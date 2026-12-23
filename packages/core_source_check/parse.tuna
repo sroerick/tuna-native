@@ -25,6 +25,785 @@ def scan_while s pred i0 =
   in
   go i0
 
+-- ── S-expression surface syntax (shared with core/compiler) ─────────────
+def before_newline c = c >= 0 && c != 10
+def scan_bytes s pred i = scan_while s pred i
+def reverse values =
+  let rec go remaining acc =
+    match remaining with
+    | <> -> acc
+    | <head, rest> -> go rest (<head, acc>)
+  in
+  go values <>
+
+-- ── S-expression surface syntax ─────────────────────────────────────────
+-- A module may be written in ML style or Lisp style.  Lisp source is parsed
+-- here and rendered to the documented ML surface before the ordinary lexer
+-- runs, so compiler, package gate, type checker, perf and AOT all share one
+-- downstream pipeline.
+
+def sexp_ok value = <"ok" | value>
+def sexp_err message = <"err" | message>
+
+def sexp_ws c = c == 32 || c == 9 || c == 10 || c == 13
+def sexp_delim c =
+  c < 0 || sexp_ws c || c == 40 || c == 41 || c == 34 || c == 59
+def sexp_atom_byte c = not (sexp_delim c)
+
+def sexp_skip source i =
+  let rec go j =
+    match byte source j with
+    | c when sexp_ws c -> go (j + 1)
+    | 59 -> go (scan_bytes source before_newline (j + 1))
+    | 45 when byte source (j + 1) == 45 ->
+        go (scan_bytes source before_newline (j + 2))
+    | _ -> j
+  in
+  go i
+
+def sexp_string_end source i =
+  let rec go j =
+    match byte source j with
+    | -1 -> <false, "unterminated string">
+    | 34 -> <true, j>
+    | 92 -> go (j + 2)
+    | _ -> go (j + 1)
+  in
+  go i
+
+def rec sexp_all_digits atom i =
+  match byte atom i with
+  | -1 -> true
+  | c when c >= 48 && c <= 57 -> sexp_all_digits atom (i + 1)
+  | _ -> false
+
+def sexp_atom_value atom =
+  let n = prim("bytes.len", atom) in
+  match n == 0 with
+  | true -> <"s_sym" | atom>
+  | false ->
+      let c0 = byte atom 0 in
+      let start =
+        match c0 == 45 with
+        | true -> 1
+        | false -> 0
+      in
+      (match n > start && sexp_all_digits atom start with
+       | false -> <"s_sym" | atom>
+       | true ->
+           (match prim("bytes.to_int", atom) with
+            | <true, value> -> <"s_int" | value>
+            | _ -> <"s_sym" | atom>))
+
+def rec sexp_read source i =
+  let i = sexp_skip source i in
+  match byte source i with
+  | -1 -> <false, "unexpected end of S-expression">
+  | 40 ->
+      let rec items p acc =
+        let p = sexp_skip source p in
+        match byte source p with
+        | -1 -> <false, "unclosed S-expression list">
+        | 41 -> <true, <"s_list" | reverse acc>, p + 1>
+        | _ ->
+            (match sexp_read source p with
+             | <true, item, next> -> items next (<item, acc>)
+             | err -> err)
+      in
+      items (i + 1) <>
+  | 41 -> <false, "unexpected ')'">
+  | 34 ->
+      (match sexp_string_end source (i + 1) with
+       | <true, stop> ->
+           let raw = slice source (i + 1) (stop - i - 1) in
+           <true, <"s_str" | raw>, stop + 1>
+       | err -> err)
+  | _ ->
+      let stop = scan_bytes source sexp_atom_byte i in
+      let atom = slice source i (stop - i) in
+      <true, sexp_atom_value atom, stop>
+
+def sexp_read_forms source =
+  let total = prim("bytes.len", source) in
+  let rec go i acc =
+    let i = sexp_skip source i in
+    match i >= total with
+    | true -> <true, reverse acc>
+    | false ->
+        (match sexp_read source i with
+         | <true, form, next> -> go next (<form, acc>)
+         | err -> err)
+  in
+  go 0 <>
+
+def sexp_tag_literal sx =
+  match sx with
+  | <"s_str" | raw> -> sexp_ok ("\"" ++ raw ++ "\"")
+  | <"s_sym" | name> -> sexp_ok ("\"" ++ name ++ "\"")
+  | _ -> sexp_err "expected a rose tree tag"
+
+def rec sexp_ml_pat pat =
+  let rec join_pats sep xs =
+    match xs with
+    | <> -> sexp_ok ""
+    | <p, <>> -> sexp_ml_pat p
+    | <p, rest> ->
+        (match sexp_ml_pat p with
+         | <"ok" | s> ->
+             (match join_pats sep rest with
+              | <"ok" | r> -> sexp_ok (s ++ sep ++ r)
+              | err -> err)
+         | err -> err)
+  in
+  match pat with
+  | <"s_sym" | "_"> -> sexp_ok "_"
+  | <"s_sym" | s> -> sexp_ok s
+  | <"s_int" | n> -> sexp_ok (prim("int.to_bytes", n))
+  | <"s_str" | raw> -> sexp_ok ("\"" ++ raw ++ "\"")
+  | <"s_list" | <>> -> sexp_ok "<>"
+  | <"s_list" | << "s_sym" | head >, rest >> ->
+      (match head with
+       | "leaf" -> sexp_ok "<>"
+       | "tree" | "fork" ->
+           (match join_pats ", " rest with
+            | <"ok" | xs> -> sexp_ok ("<" ++ xs ++ ">")
+            | err -> err)
+       | "stem" ->
+           (match rest with
+            | <p, <>> ->
+                (match sexp_ml_pat p with
+                 | <"ok" | s> -> sexp_ok ("<" ++ s ++ ">")
+                 | err -> err)
+            | _ -> sexp_err "stem pattern expects one child")
+       | "rose" ->
+           (match rest with
+            | <tag_sx, children> ->
+                (match sexp_tag_literal tag_sx with
+                 | <"ok" | tag> ->
+                     (match join_pats ", " children with
+                      | <"ok" | cs> ->
+                          let body = match cs with | "" -> "|>" | _ -> "| " ++ cs ++ ">" in
+                          sexp_ok ("<" ++ tag ++ " " ++ body)
+                      | err -> err)
+                 | err -> err)
+            | _ -> sexp_err "rose pattern expects a tag")
+       | "list" ->
+           (match join_pats "; " rest with
+            | <"ok" | xs> -> sexp_ok ("[" ++ xs ++ "]")
+            | err -> err)
+       | "cons" | "::" ->
+           (match rest with
+            | <h, <t, <>>> ->
+                (match sexp_ml_pat h with
+                 | <"ok" | hs> ->
+                     (match sexp_ml_pat t with
+                      | <"ok" | ts> -> sexp_ok ("(" ++ hs ++ " :: " ++ ts ++ ")")
+                      | err -> err)
+                 | err -> err)
+            | _ -> sexp_err "cons pattern expects two arguments")
+       | "or" ->
+           (match join_pats " | " rest with
+            | <"ok" | xs> -> sexp_ok xs
+            | err -> err)
+       | _ -> sexp_err ("unknown pattern form: " ++ head))
+  | _ -> sexp_err "invalid pattern"
+
+def rec sexp_join_symbols items =
+  match items with
+  | <> -> sexp_ok ""
+  | << "s_sym" | name >, rest> ->
+      (match sexp_join_symbols rest with
+       | <"ok" | tail> ->
+           let joined = match tail with | "" -> name | _ -> name ++ " " ++ tail in
+           sexp_ok joined
+       | err -> err)
+  | _ -> sexp_err "expected an identifier"
+
+def sexp_ml_params sx =
+  match sx with
+  | <"s_list" | items> -> sexp_join_symbols items
+  | <"s_sym" | name> -> sexp_ok name
+  | _ -> sexp_err "expected a parameter list"
+
+def sexp_ml_string_lit sx =
+  match sx with
+  | <"s_str" | raw> -> sexp_ok ("\"" ++ raw ++ "\"")
+  | _ -> sexp_err "expected a string literal"
+
+def sexp_ml_symbol sx =
+  match sx with
+  | <"s_sym" | name> -> sexp_ok name
+  | _ -> sexp_err "expected a symbol"
+
+def sexp_ml_prim_name sx =
+  match sx with
+  | <"s_str" | raw> -> sexp_ok ("\"" ++ raw ++ "\"")
+  | <"s_sym" | name> -> sexp_ok ("\"" ++ name ++ "\"")
+  | _ -> sexp_err "expected a primitive name"
+
+def rec sexp_ml_expr sx =
+  let rec op_left op xs acc =
+    match xs with
+    | <> -> sexp_ok acc
+    | <x, rest> ->
+        (match sexp_ml_expr x with
+         | <"ok" | s> ->
+             let next =
+               match acc with
+               | "" -> s
+               | _ -> "(" ++ acc ++ " " ++ op ++ " " ++ s ++ ")"
+             in
+             op_left op rest next
+         | err -> err)
+  in
+  let rec op_right op xs =
+    match xs with
+    | <> -> sexp_ok ""
+    | <x, <>> -> sexp_ml_expr x
+    | <x, rest> ->
+        (match sexp_ml_expr x with
+         | <"ok" | s> ->
+             (match op_right op rest with
+              | <"ok" | r> -> sexp_ok ("(" ++ s ++ " " ++ op ++ " " ++ r ++ ")")
+              | err -> err)
+         | err -> err)
+  in
+  let rec op_binary op xs =
+    match xs with
+    | <a, <b, <>>> ->
+        (match sexp_ml_expr a with
+         | <"ok" | as_> ->
+             (match sexp_ml_expr b with
+              | <"ok" | bs> -> sexp_ok ("(" ++ as_ ++ " " ++ op ++ " " ++ bs ++ ")")
+              | err -> err)
+         | err -> err)
+    | _ -> sexp_err ("operator " ++ op ++ " expects two arguments")
+  in
+  let rec app_args xs acc =
+    match xs with
+    | <> -> sexp_ok acc
+    | <x, rest> ->
+        (match sexp_ml_expr x with
+         | <"ok" | s> ->
+             let piece = "(" ++ s ++ ")" in
+             let next = match acc with | "" -> piece | _ -> acc ++ " " ++ piece in
+             app_args rest next
+         | err -> err)
+  in
+  let rec match_arms xs acc =
+    match xs with
+    | <> -> sexp_ok acc
+    | << "s_list" | <pat_sx, arm_rest> >, rest> ->
+        let add arm =
+          let next = match acc with | "" -> arm | _ -> acc ++ " " ++ arm in
+          match_arms rest next
+        in
+        (match sexp_ml_pat pat_sx with
+         | <"ok" | ps> ->
+             (match arm_rest with
+              | <body_sx, <>> ->
+                  (match sexp_ml_expr body_sx with
+                   | <"ok" | bs> -> add ("| " ++ ps ++ " -> (" ++ bs ++ ")")
+                   | err -> err)
+              | << "s_sym" | "when" >, <guard_sx, <body_sx, <>>>> ->
+                  (match sexp_ml_expr guard_sx with
+                   | <"ok" | gs> ->
+                       (match sexp_ml_expr body_sx with
+                        | <"ok" | bs> -> add ("| " ++ ps ++ " when (" ++ gs ++ ") -> (" ++ bs ++ ")")
+                        | err -> err)
+                   | err -> err)
+              | _ -> sexp_err "match arm expects (pattern body) or (pattern when guard body)")
+         | err -> err)
+    | _ -> sexp_err "invalid match arm"
+  in
+  let rec cond_arms xs acc =
+    match xs with
+    | <> -> sexp_ok acc
+    | << "s_list" | <guard_sx, <body_sx, <>>> >, rest> ->
+        let is_else =
+          match guard_sx with
+          | <"s_sym" | "else"> -> true
+          | <"s_sym" | "_"> -> true
+          | _ -> false
+        in
+        (match sexp_ml_expr body_sx with
+         | <"ok" | bs> ->
+             let arm =
+               match is_else with
+               | true -> "| _ -> (" ++ bs ++ ")"
+               | false ->
+                   (match sexp_ml_expr guard_sx with
+                    | <"ok" | gs> -> "| (" ++ gs ++ ") -> (" ++ bs ++ ")"
+                    | _ -> "| _ -> (" ++ bs ++ ")")
+             in
+             let next = match acc with | "" -> arm | _ -> acc ++ " " ++ arm in
+             cond_arms rest next
+         | err -> err)
+    | _ -> sexp_err "cond expects (cond (guard body) ... (else body))"
+  in
+  let rec cond_expr xs =
+    match cond_arms xs "" with
+    | <"ok" | arms> -> sexp_ok ("(cond " ++ arms ++ ")")
+    | err -> err
+  in
+  let rec record_fields xs acc =
+    match xs with
+    | <> -> sexp_ok acc
+    | << "s_list" | <key_sx, <val_sx, <>>> >, rest> ->
+        (match sexp_ml_symbol key_sx with
+         | <"ok" | key> ->
+             (match sexp_ml_expr val_sx with
+              | <"ok" | val> ->
+                  let piece = key ++ " = (" ++ val ++ ")" in
+                  let next = match acc with | "" -> piece | _ -> acc ++ "; " ++ piece in
+                  record_fields rest next
+              | err -> err)
+         | err -> err)
+    | _ -> sexp_err "record expects (record (key value) ...)"
+  in
+  let rec tree_args xs acc =
+    match xs with
+    | <> -> sexp_ok acc
+    | <x, rest> ->
+        (match sexp_ml_expr x with
+         | <"ok" | s> ->
+             let next = match acc with | "" -> s | _ -> acc ++ ", " ++ s in
+             tree_args rest next
+         | err -> err)
+  in
+  let rec list_args xs acc =
+    match xs with
+    | <> -> sexp_ok acc
+    | <x, rest> ->
+        (match sexp_ml_expr x with
+         | <"ok" | s> ->
+             let next = match acc with | "" -> s | _ -> acc ++ "; " ++ s in
+             list_args rest next
+         | err -> err)
+  in
+  let rec ml_bindings pairs body =
+    match pairs with
+    | <> -> sexp_ok body
+    | << "s_list" | <name_sx, <val_sx, <>>> >, rest> ->
+        (match sexp_ml_symbol name_sx with
+         | <"ok" | name> ->
+             (match sexp_ml_expr val_sx with
+              | <"ok" | val> ->
+                  (match ml_bindings rest body with
+                   | <"ok" | inner> ->
+                       sexp_ok ("(let " ++ name ++ " = (" ++ val ++ ") in " ++ inner ++ ")")
+                   | err -> err)
+              | err -> err)
+         | err -> err)
+    | _ -> sexp_err "expected (name value) binding"
+  in
+  match sx with
+  | <"s_int" | n> -> sexp_ok (prim("int.to_bytes", n))
+  | <"s_str" | raw> -> sexp_ok ("\"" ++ raw ++ "\"")
+  | <"s_sym" | name> -> sexp_ok name
+  | <"s_list" | <>> -> sexp_ok "<>"
+  | <"s_list" | << "s_sym" | head >, rest >> ->
+      (match head with
+       | "leaf" -> sexp_ok "<>"
+       | "fn" | "fun" | "lambda" ->
+           (match rest with
+            | <params_sx, <body_sx, <>>> ->
+                (match sexp_ml_params params_sx with
+                 | <"ok" | ps> ->
+                     (match ps with
+                      | "" -> sexp_err "fn expects at least one parameter"
+                      | _ ->
+                          (match sexp_ml_expr body_sx with
+                           | <"ok" | bs> -> sexp_ok ("(fn " ++ ps ++ " -> (" ++ bs ++ "))")
+                           | err -> err))
+                 | err -> err)
+            | _ -> sexp_err "fn expects (fn (params...) body)")
+       | "let" ->
+           (match rest with
+            | << "s_sym" | "rec" >, << "s_sym" | name >, <params_sx, <value_sx, <body_sx, <>>>>>> ->
+                (match sexp_ml_params params_sx with
+                 | <"ok" | ps> ->
+                     (match sexp_ml_expr value_sx with
+                      | <"ok" | vs> ->
+                          (match sexp_ml_expr body_sx with
+                           | <"ok" | bs> ->
+                               let params = match ps with | "" -> "" | _ -> " " ++ ps in
+                               sexp_ok ("(let rec " ++ name ++ params ++ " = (" ++ vs ++ ") in (" ++ bs ++ "))")
+                           | err -> err)
+                      | err -> err)
+                 | err -> err)
+            | << "s_sym" | name >, <value_sx, <body_sx, <>>>> ->
+                (match sexp_ml_expr value_sx with
+                 | <"ok" | vs> ->
+                     (match sexp_ml_expr body_sx with
+                      | <"ok" | bs> -> sexp_ok ("(let " ++ name ++ " = (" ++ vs ++ ") in (" ++ bs ++ "))")
+                      | err -> err)
+                 | err -> err)
+            | <bindings_sx, <body_sx, <>>> ->
+                (match bindings_sx with
+                 | <"s_list" | pairs> ->
+                     (match sexp_ml_expr body_sx with
+                      | <"ok" | body> ->
+                          (match ml_bindings pairs ("(" ++ body ++ ")") with
+                           | <"ok" | text> -> sexp_ok text
+                           | err -> err)
+                      | err -> err)
+                 | _ -> sexp_err "let expects (let ((x value) ...) body)")
+            | _ -> sexp_err "let expects (let x value body) or (let ((x value) ...) body)")
+       | "letrec" ->
+           (match rest with
+            | << "s_sym" | name >, <params_sx, <value_sx, <body_sx, <>>>>> ->
+                (match sexp_ml_params params_sx with
+                 | <"ok" | ps> ->
+                     (match sexp_ml_expr value_sx with
+                      | <"ok" | vs> ->
+                          (match sexp_ml_expr body_sx with
+                           | <"ok" | bs> ->
+                               let params = match ps with | "" -> "" | _ -> " " ++ ps in
+                               sexp_ok ("(let rec " ++ name ++ params ++ " = (" ++ vs ++ ") in (" ++ bs ++ "))")
+                           | err -> err)
+                      | err -> err)
+                 | err -> err)
+            | _ -> sexp_err "letrec expects (letrec name (params...) value body)")
+       | "let-pat" | "let?" ->
+           (match rest with
+            | <pat_sx, <value_sx, <body_sx, <>>>> ->
+                (match sexp_ml_pat pat_sx with
+                 | <"ok" | ps> ->
+                     (match sexp_ml_expr value_sx with
+                      | <"ok" | vs> ->
+                          (match sexp_ml_expr body_sx with
+                           | <"ok" | bs> ->
+                               let kw = match head with | "let?" -> "let? " | _ -> "let " in
+                               sexp_ok ("(" ++ kw ++ ps ++ " = (" ++ vs ++ ") in (" ++ bs ++ "))")
+                           | err -> err)
+                      | err -> err)
+                 | err -> err)
+            | _ -> sexp_err "let-pat expects (let-pat pattern value body)")
+       | "match" ->
+           (match rest with
+            | <scrut_sx, arms> ->
+                (match sexp_ml_expr scrut_sx with
+                 | <"ok" | ss> ->
+                     (match match_arms arms "" with
+                      | <"ok" | as_> -> sexp_ok ("(match (" ++ ss ++ ") with " ++ as_ ++ ")")
+                      | err -> err)
+                 | err -> err)
+            | _ -> sexp_err "match expects (match scrutinee (pattern body) ...)")
+       | "if" ->
+           (match rest with
+            | <cond_sx, <then_sx, <else_sx, <>>>> ->
+                (match sexp_ml_expr cond_sx with
+                 | <"ok" | cs> ->
+                     (match sexp_ml_expr then_sx with
+                      | <"ok" | ts> ->
+                          (match sexp_ml_expr else_sx with
+                           | <"ok" | es> ->
+                               sexp_ok ("(if (" ++ cs ++ ") then (" ++ ts ++ ") else (" ++ es ++ "))")
+                           | err -> err)
+                      | err -> err)
+                 | err -> err)
+            | _ -> sexp_err "if expects (if condition then-expr else-expr)")
+       | "cond" -> cond_expr rest
+       | "not" ->
+           (match rest with
+            | <x, <>> ->
+                (match sexp_ml_expr x with
+                 | <"ok" | s> -> sexp_ok ("(not (" ++ s ++ "))")
+                 | err -> err)
+            | _ -> sexp_err "not expects one argument")
+       | "-" ->
+           (match rest with
+            | <x, <>> ->
+                (match sexp_ml_expr x with
+                 | <"ok" | s> -> sexp_ok ("(- " ++ s ++ ")")
+                 | err -> err)
+            | _ ->
+                (match op_left "-" rest "" with
+                 | <"ok" | s> -> sexp_ok ("(" ++ s ++ ")")
+                 | err -> err))
+       | "+" | "*" | "/" | "%" | "++" | "|>" ->
+           (match op_left head rest "" with
+            | <"ok" | s> -> sexp_ok ("(" ++ s ++ ")")
+            | err -> err)
+       | "&&" | "and" ->
+           (match op_left "&&" rest "" with
+            | <"ok" | s> -> sexp_ok ("(" ++ s ++ ")")
+            | err -> err)
+       | "||" | "or" ->
+           (match op_left "||" rest "" with
+            | <"ok" | s> -> sexp_ok ("(" ++ s ++ ")")
+            | err -> err)
+       | "==" | "!=" | "<" | "<=" | ">" | ">=" -> op_binary head rest
+       | "::" -> op_right "::" rest
+       | "cons" ->
+           (match rest with
+            | <h, <t, <>>> -> op_binary "::" rest
+            | _ -> sexp_err "cons expects two arguments")
+       | "prim" ->
+           (match rest with
+            | <name_sx, args> ->
+                (match sexp_ml_prim_name name_sx with
+                 | <"ok" | name> ->
+                     (match app_args args "" with
+                      | <"ok" | "" > -> sexp_ok ("prim(" ++ name ++ ")")
+                      | <"ok" | as_> -> sexp_ok ("prim(" ++ name ++ ", " ++ as_ ++ ")")
+                      | err -> err)
+                 | err -> err)
+            | _ -> sexp_err "prim expects a primitive name")
+       | "list" ->
+           (match list_args rest "" with
+            | <"ok" | xs> -> sexp_ok ("[" ++ xs ++ "]")
+            | err -> err)
+       | "record" ->
+           (match record_fields rest "" with
+            | <"ok" | fs> -> sexp_ok ("{ " ++ fs ++ " }")
+            | err -> err)
+       | "field" ->
+           (match rest with
+            | <base_sx, <field_sx, <>>> ->
+                (match sexp_ml_expr base_sx with
+                 | <"ok" | bs> ->
+                     (match sexp_ml_symbol field_sx with
+                      | <"ok" | fs> -> sexp_ok ("((" ++ bs ++ ")." ++ fs ++ ")")
+                      | err -> err)
+                 | err -> err)
+            | _ -> sexp_err "field expects (field expr name)")
+       | "tree" ->
+           (match rest with
+            | <> -> sexp_ok "<>"
+            | <x, <>> ->
+                (match sexp_ml_expr x with
+                 | <"ok" | s> -> sexp_ok ("<" ++ s ++ ">")
+                 | err -> err)
+            | _ ->
+                (match tree_args rest "" with
+                 | <"ok" | xs> -> sexp_ok ("<" ++ xs ++ ">")
+                 | err -> err))
+       | "stem" ->
+           (match rest with
+            | <x, <>> ->
+                (match sexp_ml_expr x with
+                 | <"ok" | s> -> sexp_ok ("<" ++ s ++ ">")
+                 | err -> err)
+            | _ -> sexp_err "stem expects one child")
+       | "fork" ->
+           (match rest with
+            | <x, <>> ->
+                (match sexp_ml_expr x with
+                 | <"ok" | s> -> sexp_ok ("<" ++ s ++ ">")
+                 | err -> err)
+            | _ ->
+                (match tree_args rest "" with
+                 | <"ok" | xs> -> sexp_ok ("<" ++ xs ++ ">")
+                 | err -> err))
+       | "rose" ->
+           (match rest with
+            | <tag_sx, children> ->
+                (match sexp_tag_literal tag_sx with
+                 | <"ok" | tag> ->
+                     (match tree_args children "" with
+                      | <"ok" | "" > -> sexp_ok ("<" ++ tag ++ " |>")
+                      | <"ok" | cs> -> sexp_ok ("<" ++ tag ++ " | " ++ cs ++ ">")
+                      | err -> err)
+                 | err -> err)
+            | _ -> sexp_err "rose expects a tag")
+       | _ ->
+           (match app_args rest "" with
+            | <"ok" | "" > -> sexp_ok head
+            | <"ok" | as_> -> sexp_ok ("(" ++ head ++ " " ++ as_ ++ ")")
+            | err -> err))
+  | <"s_list" | <head_sx, args>> ->
+      (match sexp_ml_expr head_sx with
+       | <"ok" | hs> ->
+           (match app_args args "" with
+            | <"ok" | "" > -> sexp_ok hs
+            | <"ok" | as_> -> sexp_ok ("(" ++ hs ++ " " ++ as_ ++ ")")
+            | err -> err)
+       | err -> err)
+  | _ -> sexp_err "invalid expression"
+
+def sexp_ml_import_syms items =
+  let rec go rem acc =
+    match rem with
+    | <> -> sexp_ok acc
+    | << "s_sym" | name >, rest> ->
+        let next = match acc with | "" -> name | _ -> acc ++ ", " ++ name in
+        go rest next
+    | << "s_list" | << "s_sym" | name >, << "s_sym" | "as" >, << "s_sym" | alias >, <>>>>>, rest > ->
+        let entry = name ++ " as " ++ alias in
+        let next = match acc with | "" -> entry | _ -> acc ++ ", " ++ entry in
+        go rest next
+    | _ -> sexp_err "expected import symbols (name or (name as alias))"
+  in
+  go items ""
+
+def sexp_ml_import rest =
+  match rest with
+  | << "s_str" | pkg >, <>> -> sexp_ok ("import \"" ++ pkg ++ "\"")
+  | << "s_str" | pkg >, << "s_list" | syms >, <>>> ->
+      (match sexp_ml_import_syms syms with
+       | <"ok" | "" > -> sexp_ok ("import \"" ++ pkg ++ "\"")
+       | <"ok" | text> -> sexp_ok ("import \"" ++ pkg ++ "\" [" ++ text ++ "]")
+       | err -> err)
+  | _ -> sexp_err "import expects a package string and optional symbol list"
+
+def sexp_ml_accept arest =
+  let parse_one caps label expr =
+    match sexp_ml_string_lit label with
+    | <"ok" | ls> ->
+        (match sexp_ml_expr expr with
+         | <"ok" | es> ->
+             let caps_txt =
+               match caps with
+               | <true, ctext> -> "[" ++ ctext ++ "] "
+               | _ -> ""
+             in
+             sexp_ok ("accept " ++ caps_txt ++ ls ++ " = (" ++ es ++ ")")
+         | err -> err)
+    | err -> err
+  in
+  match arest with
+  | <label, <expr, <>>> -> parse_one (<false, <>>) label expr
+  | << "s_list" | caps_items >, <label, <expr, <>>>> ->
+      (match sexp_join_symbols caps_items with
+       | <"ok" | ctext> -> parse_one (<true, ctext>) label expr
+       | err -> err)
+  | _ -> sexp_err "accept expects (accept \"label\" expr) or (accept (caps...) \"label\" expr)"
+
+def sexp_ml_spec rest =
+  match rest with
+  | << "s_sym" | target >, << "s_str" | doc >, tail >> ->
+      let rec go rem status caps accepts =
+        match rem with
+        | <> ->
+            let caps_part =
+              match caps with
+              | <true, ctext> -> " caps [" ++ ctext ++ "]"
+              | _ -> ""
+            in
+            let acc_part =
+              match accepts with
+              | <> -> ""
+              | _ ->
+                  let ordered = reverse accepts in
+                  let rec join_acc xs acc =
+                    match xs with
+                    | <> -> acc
+                    | <item, rest> ->
+                        let next = match acc with | "" -> item | _ -> acc ++ " " ++ item in
+                        join_acc rest next
+                  in
+                  " " ++ join_acc ordered ""
+            in
+            sexp_ok ("spec " ++ target ++ " \"" ++ doc ++ "\" status " ++ status ++ caps_part ++ acc_part)
+        | << "s_list" | << "s_sym" | "status" >, << "s_sym" | st >, <>>>>, rem2 > ->
+            go rem2 st caps accepts
+        | << "s_list" | << "s_sym" | "caps" >, caps_items >>, rem2 > ->
+            (match sexp_join_symbols caps_items with
+             | <"ok" | ctext> -> go rem2 status (<true, ctext>) accepts
+             | err -> err)
+        | << "s_list" | << "s_sym" | "accept" >, arest >>, rem2 > ->
+            (match sexp_ml_accept arest with
+             | <"ok" | clause> -> go rem2 status caps (<clause, accepts>)
+             | err -> err)
+        | _ -> sexp_err "unknown spec item"
+      in
+      go tail "implemented" (<false, <>>) <>
+  | _ -> sexp_err "spec expects a target and documentation string"
+
+def sexp_ml_def_decl exported is_rec name params_sx body_sx =
+  match sexp_ml_params params_sx with
+  | <"ok" | ptext> ->
+      (match sexp_ml_expr body_sx with
+       | <"ok" | body> ->
+           let head = match exported with | true -> "export " | false -> "" in
+           let rec_kw = match is_rec with | true -> "def rec " | false -> "def " in
+           let params = match ptext with | "" -> "" | _ -> " " ++ ptext in
+           sexp_ok (head ++ rec_kw ++ name ++ params ++ " = " ++ "(" ++ body ++ ")")
+       | err -> err)
+  | err -> err
+
+def sexp_ml_def_after exported is_rec rest =
+  match rest with
+  | << "s_sym" | name >, <params_sx, <body_sx, <>>>> ->
+      sexp_ml_def_decl exported is_rec name params_sx body_sx
+  | << "s_sym" | name >, <body_sx, <>>> ->
+      (match sexp_ml_expr body_sx with
+       | <"ok" | body> ->
+           let head = match exported with | true -> "export " | false -> "" in
+           let rec_kw = match is_rec with | true -> "def rec " | false -> "def " in
+           sexp_ok (head ++ rec_kw ++ name ++ " = (" ++ body ++ ")")
+       | err -> err)
+  | << "s_list" | << "s_sym" | name >, param_items >>, <body_sx, <>>> ->
+      (match sexp_join_symbols param_items with
+       | <"ok" | ptext> ->
+           (match sexp_ml_expr body_sx with
+            | <"ok" | body> ->
+                let head = match exported with | true -> "export " | false -> "" in
+                let rec_kw = match is_rec with | true -> "def rec " | false -> "def " in
+                let params = match ptext with | "" -> "" | _ -> " " ++ ptext in
+                sexp_ok (head ++ rec_kw ++ name ++ params ++ " = (" ++ body ++ ")")
+            | err -> err)
+       | err -> err)
+  | _ -> sexp_err "def expects (def name (params...) body) or (def name body)"
+
+def sexp_ml_def exported rest =
+  match rest with
+  | << "s_sym" | "rec" >, after> -> sexp_ml_def_after exported true after
+  | _ -> sexp_ml_def_after exported false rest
+
+def sexp_ml_top_form sx =
+  match sx with
+  | <"s_list" | << "s_sym" | head >, rest >> ->
+      (match head with
+       | "import" -> sexp_ml_import rest
+       | "spec" -> sexp_ml_spec rest
+       | "def" -> sexp_ml_def false rest
+       | "export" ->
+           (match rest with
+            | << "s_sym" | "def" >, def_rest> -> sexp_ml_def true def_rest
+            | << "s_list" | << "s_sym" | "def" >, def_rest >>, <>> -> sexp_ml_def true def_rest
+            | _ -> sexp_err "export expects a def form")
+       | "export-def" -> sexp_ml_def true rest
+       | "defrec" -> sexp_ml_def false (< <"s_sym" | "rec">, rest >)
+       | "export-defrec" -> sexp_ml_def true (< <"s_sym" | "rec">, rest >)
+       | _ -> sexp_err ("unknown top-level form: " ++ head))
+  | _ -> sexp_err "expected a top-level S-expression form"
+
+def sexp_ml_source source =
+  match sexp_read_forms source with
+  | <true, forms> ->
+      let rec go rem acc =
+        match rem with
+        | <> -> <true, acc>
+        | <form, rest> ->
+            (match sexp_ml_top_form form with
+             | <"ok" | text> ->
+                 let next = match acc with | "" -> text | _ -> acc ++ "\n" ++ text in
+                 go rest next
+             | <"err" | msg> -> <false, msg>
+             | _ -> <false, "invalid top-level form">)
+      in
+      go forms ""
+  | <false, msg> -> <false, msg>
+  | _ -> <false, "invalid S-expression source">
+
+def surface_skip_trivia source i =
+  let rec go j =
+    match byte source j with
+    | c when sexp_ws c -> go (j + 1)
+    | 59 -> go (scan_bytes source before_newline (j + 1))
+    | 45 when byte source (j + 1) == 45 ->
+        go (scan_bytes source before_newline (j + 2))
+    | _ -> j
+  in
+  go i
+
+def surface_is_sexp source =
+  byte source (surface_skip_trivia source 0) == 40
+
+
 def hex_digit c =
   match c >= 48 && c <= 57 with
   | true -> c - 48
@@ -717,7 +1496,7 @@ def parse_top_item tokens =
   | <"def", rest> -> parse_def false false rest
   | _ -> err_p "expected top-level import, spec, or def"
 
-export def parse_source_items source =
+def parse_source_items_text source =
   let rec go input acc =
     match input with
     | <> -> <"ok" | list_rev acc>
@@ -731,6 +1510,16 @@ export def parse_source_items source =
   | <true, tokens> -> go tokens []
   | <false, msg> -> <"err" | msg>
   | _ -> <"err" | "lexical error">
+
+export def parse_source_items source =
+  let text = prim("bytes.concat", "", source) in
+  match surface_is_sexp text with
+  | true ->
+      (match sexp_ml_source text with
+       | <true, ml> -> parse_source_items_text ml
+       | <false, msg> -> <"err" | msg>
+       | _ -> <"err" | "invalid S-expression source">)
+  | false -> parse_source_items_text text
 
 spec parse_source_items "Parse Tuna source into a type-preserving AST with §3.9 match arm columns."
   status implemented

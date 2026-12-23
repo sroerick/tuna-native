@@ -13,9 +13,11 @@ bin/tuna build examples/check.tuna "$tmp/check"
 [[ $("$tmp/check" '(theorem wrong (forall (x y) (= x y)) (reduce))') == rejected ]]
 echo 'Native builds, typing and proof checks passed'
 ./test-verify
+./test-gc
 ./test-prove
 ./test-check
 ./test-inspect
 ./test-perf
 ./test-aot
 ./test-aot-slices
+./test-dual-syntax

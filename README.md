@@ -11,9 +11,16 @@ than Lambda Calculus. It is an ML, but it is also secretly a Lisp, and code can
 be written in either syntax. We use Triage Calculus, with rules suggested by
 Johannes Bader, as the basis for computation.
 
-**Implementation note:** Tuna’s documented source syntax is ML-style. S-expression
-syntax is used by `.tpf` proof scripts; it is not currently an alternate syntax
-for ordinary Tuna source.
+Both surfaces compile to the same Tree Calculus: a `.tuna` source file whose
+first form after comments starts with `(` is read as Lisp S-expressions and
+lowered to the ML surface before lexing. The choice is per file, and both
+styles can be mixed across a package graph:
+
+```tuna
+(import "core/std" (bytes_trim))
+(export def main (name) (++ "hello, " (bytes_trim name)))
+```
+
 
 ## Compiler
 
@@ -31,7 +38,7 @@ is bootstrapped, rather than whether it is self-hosted.
 
 Tuna features a perfer — this is like a linter for performance. You can run
 `tuna perf` on a file and it will return performance analytics on functions.
-It supports Big-O notation. x86 byte code is still intensional, and can be
+It supports Big-O notation. x86 machine code is still intensional, and can be
 inspected like a regular tree. You can use it like so:
 
 ```sh
@@ -49,54 +56,81 @@ summary defs=1 loc=9/6 ast=28 exports=1 accepts=1 findings=0 high=0 warn=0 big_o
   big-o main : O(N)  -- calls O(N) bytes_trim
 ```
 
-**Implementation note:** `tuna perf` performs static source analysis and
-reports symbolic Big-O estimates, along with compiled package DAG metrics. It
-does not measure runtime performance. The SDK calls the native output x86-64
-machine code; `.tpack` packages retain inspectable Tree Calculus structure.
-
 ## Typing
 
-Tuna is gradually typed and uses Hindley–Milner typing. Types are inferred, and
-can be enabled on a per-repo basis. As an inherent property of Tree Calculus,
-types are simply Tuna functions.
-
-**Implementation note:** The current SDK provides optional Hindley–Milner
-source checking with inferred types. It is not a gradual type system or a
-mandatory compiler gate. Type representations and inference are implemented in
-Tuna; the checker is available with `./bin/tuna check`.
+Tuna uses Hindley–Milner typing. Types are inferred, and checking is available
+per file or package graph with `./bin/tuna check`; it is optional rather than
+a mandatory compiler gate. As an inherent property of Tree Calculus, types are
+simply Tuna functions.
 
 ## Inspectability
 
 Tuna functions can be paused, branched, and altered, delivering concurrent
-results. This is useful for debugging and inspectability. Please see the
-following examples.
+results. This is useful for debugging and inspectability.
 
-**Implementation note:** The runtime includes actors and fuel-sliced VM
-execution. The current README does not yet show a user-facing example of
-pausing, branching, and altering a function, so this section would benefit
-from one.
+The VM's `tree.step` primitive runs a computation for a fuel budget and returns
+either a normal value or the paused VM state as an ordinary rose tree. A paused
+state can be inspected, resumed, copied, or rewritten. [`examples/inspect.tuna`](examples/inspect.tuna)
+pauses a function at a pending host operation, then branches the same paused
+state with two different values:
+
+```tuna
+def guest _ = prim("host.now_ns", <>) + 1
+
+def deliver v state =
+  match state with
+  | <"vm" | "pending", _, _, stack, dirty> ->
+      <"vm" | "deliver", v, <>, stack, dirty>
+  | _ -> state
+
+def finish state =
+  match prim("tree.step", 1000, state) with
+  | <"vm" | "normal", v, _, _, _> -> prim("int.to_bytes", v)
+  | <"vm" | mode, _, _, _, _> -> "stopped: " ++ mode
+  | _ -> "invalid state"
+
+export def main _ =
+  let paused = prim("tree.step", 100, <"vm" | "run", guest, <>, <>, <>>) in
+  finish (deliver 41 paused) ++ " / " ++ finish (deliver 99 paused)
+```
+
+```sh
+./bin/tuna build examples/inspect.tuna ./inspect
+./inspect
+# 42 / 100
+```
+
+The runtime also provides BEAM-style actors (`actor.spawn`, `actor.send`,
+`actor.recv`) with fuel-sliced preemptive scheduling.
 
 ## Proofs
 
 Tuna has a proof engine built in. Statements about the compiler and memory
 management are formally provable. Proofs are just Tuna functions.
 
-**Implementation note:** The SDK includes a native proof engine and a Tuna
-proof kernel, with bundled examples proving Tree Calculus laws. Compiler
-correctness and memory-management proofs are not included in the current
-examples. Proof scripts use `.tpf` syntax and are checked into proof objects
-by the kernel.
+Bundled examples prove the Tree Calculus core laws (`examples/core_laws.tpf`),
+the AOT lowering laws (`examples/aot_laws.tpf`), and free-list allocator
+invariants (`examples/allocator_laws.tpf`). Proof scripts use `.tpf` syntax and
+are checked into proof objects by the native kernel.
 
 ## Memory
 
-Memory can be managed directly by Tuna, or garbage collected or anything in
-between. Memory management strategies can be hot swapped during execution. See
-examples:
+Tuna programs do not allocate or free memory directly: every value is an
+immutable tree in the VM heap, with integers and bytes in side arenas. A
+tracing Cheney two-space collector reclaims unreachable trees and preserves
+shared subtrees. The runtime selects an internal collection mode (space
+release, space reuse, or nursery) for its workload; these policies are not
+exposed as a user-facing memory API.
 
-**Implementation note:** The VM has allocation and garbage-collection modes,
-but these are currently runtime internals; I couldn’t find a user-facing API
-for directly managing memory or hot-swapping strategies. The README also lists
-general ownership analysis as open work.
+Use `tuna perf --memory` for static allocation and copying analysis (see
+above). `examples/allocator_laws.tpf` proves free-list allocator invariants in
+the proof kernel.
+
+For testing the collector, the runtime reads three environment variables:
+`TCVM_GC_MODE=0|1|2` selects release, space-reuse, or nursery mode for newly
+created VMs; `TCVM_GC_STATS=1` writes one line per collection to stderr
+(`gc mode=<m> full=<n> minor=<n> top=<n> cap=<n>`); and `TCVM_GC_STRESS=1`
+forces a collection at the next allocation or loop safepoint.
 
 ## First Class Trees
 
@@ -158,6 +192,8 @@ and rebuilt by `./bootstrap`.
 
 ```bash
 ./bin/tuna prove examples/core_laws.tpf
+./bin/tuna prove examples/aot_laws.tpf
+./bin/tuna prove examples/allocator_laws.tpf
 ```
 
 Runs `core/tpf.verify_tpf` and `core/proof_kernel` natively (zero OCaml/Rocq), printing `QED <theorem>` for each proved theorem and failing with exit code 1 and the failing theorem/diagnostic on rejection.

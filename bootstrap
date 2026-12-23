@@ -16,7 +16,8 @@ bash compiler.sh "$tmp/second" "$tmp/tools" "$tmp/rebuilt"
 bash graph.sh "$tmp/second" "$tmp/rebuilt" "$tmp/libraries" libraries.manifest
 bash order.sh "$tmp/second" "$tmp/libraries" > "$tmp/libraries/bundles.order"
 mkdir -p native libraries bin
-cp "$tmp/second" bin/tcvm
+cp "$tmp/second" bin/.tcvm.new
+mv -f bin/.tcvm.new bin/tcvm
 cp "$tmp/native/"*.tpack native/
 cp "$tmp/libraries/"* libraries/
 ./test

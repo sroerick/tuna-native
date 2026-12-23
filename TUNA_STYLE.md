@@ -85,6 +85,51 @@ Invoke built-in pure or host primitives with `prim("name", arg1, arg2, ...)`.
 
 ---
 
+### Lisp S-Expression Surface
+
+A `.tuna` file is read as S-expressions when its first form after comments or
+whitespace begins with `(`; otherwise it is read as the ML surface above. Both
+surfaces produce the same syntax tree and package hashes. Comments in Lisp
+source use `;` (or `--`) to end of line. Values render as follows:
+
+| Lisp form | ML surface |
+| --- | --- |
+| `(def name (params...) body)` / `(def rec name (params...) body)` | `def name params... = body` / `def rec ...` |
+| `(export def ...)` | `export def ...` |
+| `(import "pkg" (sym (other as alias)))` | `import "pkg" [sym, other as alias]` |
+| `(spec target "doc" (status implemented) (caps ...) (accept "label" expr))` | `spec ...` |
+| `()` / `(leaf)` / `(tree a b)` / `(stem a)` | `<>` / `<>` / `<a, b>` / `<a>` |
+| `(rose tag a b)` / `(rose tag)` | `<tag \| a, b>` / `<tag \|>` |
+| `(list a b)` / `(cons h t)` / `(record (k v) ...)` / `(field r k)` | `[a; b]` / `h :: t` / `{ k = v; ... }` / `r.k` |
+| `(fn (x y) body)` | `fn x y -> body` |
+| `(let x v body)` / `(let ((x v) (y w)) body)` | `let x = v in body` / nested `let` |
+| `(let-pat pat v body)` / `(let? pat v body)` | pattern-destructuring `let` / `let?` |
+| `(match scrut (pat body) (pat when guard body) ...)` | `match scrut with ...` |
+| `(if c t e)` / `(cond (g b) ... (else b))` | `if c then t else e` / `cond ...` |
+| `(prim "name" a b)` | `prim("name", a, b)` |
+| `(+ a b c)`, `(== a b)`, `(not a)` | prefix/n-ary forms of the ML operators |
+
+Patterns use the same constructors as expressions: `(tree a b)`, `(stem a)`,
+`(rose tag x)`, `(list x y)`, `(cons h t)`, and `(or p1 p2)`, alongside literal
+symbols, `_`, integers, and strings. Function application is ordinary Lisp
+application: `(f a b)`.
+
+```tuna
+(export def rec sum_positive (xs)
+  (match xs
+    ((list) 0)
+    ((cons h t) when (> h 0) (+ h (sum_positive t)))
+    ((cons _ t) (sum_positive t))))
+
+(export def classify (res)
+  (match res
+    ((rose ok) 200)
+    ((rose ok _) 200)
+    ((rose err "not_found") 404)
+    ((rose err _) 500)
+    (_ 400)))
+```
+
 ## 3. Idiomatic Examples (CI-Tested)
 
 ### 3.1 Rose Trees & Pattern Matching

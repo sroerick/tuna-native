@@ -34,7 +34,7 @@ import "core/linux_sys" [
   epollin, epollout, epoll_ctl_add, epoll_ctl_del
 ]
 import "core/tcvm_heap_x64" [
-  tcvm_heap_code, tcvm_heap_rodata,
+  tcvm_heap_code, tcvm_heap_rodata, tcvm_heap_bss,
   vm_off_nodes, vm_off_b_off, vm_off_b_len, vm_off_b_buf,
   vm_off_pending_op, vm_off_pending_arg,
   vm_off_err_ptr, vm_off_err_len, vm_off_extra_ptrs, vm_off_extra_cnt, vm_off_res_h, vm_off_gc_mode, vm_off_steps, vm_off_top, tag_leaf, tag_stem, tag_fork, mask30, ext_prim,
@@ -178,6 +178,9 @@ def rim_rodata = asm_pack_items [
   x_label "_accept_close";  x_bytes ") ";
   x_label "_pack_eval";     x_bytes "pack evaluation failed: ";
   x_label "_env_verify_fuel"; x_bytes "TCVM_VERIFY_FUEL";
+  x_label "_env_gc_mode";    x_bytes "TCVM_GC_MODE";
+  x_label "_env_gc_stats";   x_bytes "TCVM_GC_STATS";
+  x_label "_env_gc_stress";  x_bytes "TCVM_GC_STRESS";
   x_label "_err_io_read";  x_bytes "failed to read file\n";
   x_label "_err_img_miss"; x_bytes "system image not found\n";
   x_label "_err_def_miss"; x_bytes "definition not found in image or bundle\n";
@@ -1882,6 +1885,27 @@ def rim_cli_code = asm_pack_items [
   x_load_disp r12 rsp 0;               -- argc
   x_mov_rr r13 rsp; x_add_ri r13 8;    -- argv
   x_mov_rr r15 r12; x_add_ri r15 2; x_shl_ri r15 3; x_add_rr r15 rsp; -- envp
+  -- Optional GC test controls: TCVM_GC_MODE=0|1|2, TCVM_GC_STATS=1, TCVM_GC_STRESS=1
+  x_mov_rr rdi r15; x_mov_abs64 rsi "_env_gc_mode"; x_mov_imm64 rdx 12; x_call "_pack_getenv";
+  x_test_rr rax rax; x_jz "_env_gc_mode_done";
+  x_mov_rr rdi rax; x_call "_parse_u64_cstr";
+  x_cmp_ri rax 0; x_jl "_env_gc_mode_done";
+  x_cmp_ri rax 2; x_jg "_env_gc_mode_done";
+  x_add_ri rax 1;
+  x_mov_abs64 rcx "_gc_default_mode_plus1"; x_store_disp rcx 0 rax;
+  x_label "_env_gc_mode_done";
+  x_mov_rr rdi r15; x_mov_abs64 rsi "_env_gc_stats"; x_mov_imm64 rdx 13; x_call "_pack_getenv";
+  x_test_rr rax rax; x_jz "_env_gc_stats_done";
+  x_mov_rr rdi rax; x_call "_parse_u64_cstr";
+  x_cmp_ri rax 0; x_jle "_env_gc_stats_done";
+  x_mov_abs64 rcx "_gc_stats_enabled"; x_mov_imm64 rax 1; x_store_disp rcx 0 rax;
+  x_label "_env_gc_stats_done";
+  x_mov_rr rdi r15; x_mov_abs64 rsi "_env_gc_stress"; x_mov_imm64 rdx 14; x_call "_pack_getenv";
+  x_test_rr rax rax; x_jz "_env_gc_stress_done";
+  x_mov_rr rdi rax; x_call "_parse_u64_cstr";
+  x_cmp_ri rax 0; x_jle "_env_gc_stress_done";
+  x_mov_abs64 rcx "_gc_stress_enabled"; x_mov_imm64 rax 1; x_store_disp rcx 0 rax;
+  x_label "_env_gc_stress_done";
   x_mov_abs64 rax "_emb_bundle_len"; x_load_disp rcx rax 0;
   x_test_rr rcx rcx; x_jnz "_cli_embedded";
   x_cmp_ri r12 2; x_jl "_cli_bad_usage";
@@ -2505,7 +2529,7 @@ def rim_pack_cli_code = asm_pack_items [
   -- bufa now holds the toolchain directory.
   x_call "_vm_create"; x_mov_rr r15 rax;
   x_store_disp rsp 632 rax;
-  x_mov_imm64 rcx 2; x_store_disp r15 vm_off_gc_mode rcx;  -- nursery collection for compile/finalize churn
+  -- GC mode comes from _vm_create (default nursery, overridable via TCVM_GC_MODE).
   -- Rim-held handles that must survive GC during an eval live in the
   -- frame root slots (zeroed here); GC remaps them in place.
   x_mov_imm64 rax 0;
@@ -3008,7 +3032,8 @@ def tcvm_elf_items_full aot_code aot_table embed =
     aot_table;
     embed;
     rt_sha256_bss;
-    tcvm_tpk3_bss
+    tcvm_tpk3_bss;
+    tcvm_heap_bss
   ]
 
 def tcvm_elf_items_with embed =

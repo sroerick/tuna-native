@@ -1,0 +1,27 @@
+;; examples/allocator_laws.tpf — A tiny free-list allocator model.
+;; A free list is a right-nested fork of free cells. alloc exposes the
+;; first cell and the remaining list; free conses the cell back.
+
+(def cons 0)
+(def first (tri-node 0 (k-node 0) K))
+(def second (tri-node 0 (k-node 0) (k-node I)))
+(def alloc id)
+(def reset (k-node 0))
+
+(theorem alloc-returns-first-cell
+  (forall (cell rest) (= (first (alloc (cons cell rest))) cell))
+  (reduce))
+(theorem alloc-returns-remaining-list
+  (forall (cell rest) (= (second (alloc (cons cell rest))) rest))
+  (reduce))
+(theorem free-restores-free-list
+  (forall (cell rest)
+    (= (cons cell (second (alloc (cons cell rest)))) (cons cell rest)))
+  (reduce))
+(theorem alloc-after-free-reuses-cell
+  (forall (cell rest)
+    (= (first (alloc (cons cell (second (alloc (cons cell rest)))))) cell))
+  (reduce))
+(theorem reset-empties-arena
+  (forall (cell rest) (= (reset (alloc (cons cell rest))) 0))
+  (reduce))

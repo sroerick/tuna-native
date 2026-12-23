@@ -9,6 +9,15 @@ grep -Fx '  QED  k-node-beta' "$work/out"
 grep -Fx '  QED  ind-id-universal' "$work/out"
 grep -Fx 'proved 9 theorem(s) in examples/core_laws.tpf' "$work/out"
 
+bin/tuna prove examples/aot_laws.tpf > "$work/aot"
+grep -Fx '  QED  aot-leaf' "$work/aot"
+grep -Fx '  QED  aot2-b-uncurried' "$work/aot"
+grep -Fx 'proved 18 theorem(s) in examples/aot_laws.tpf' "$work/aot"
+
+bin/tuna prove examples/allocator_laws.tpf > "$work/alloc"
+grep -Fx '  QED  free-restores-free-list' "$work/alloc"
+grep -Fx 'proved 5 theorem(s) in examples/allocator_laws.tpf' "$work/alloc"
+
 cat > "$work/bad.tpf" <<'TPF'
 (theorem bogus (forall (x y) (= (K x y) y)) (reduce))
 TPF

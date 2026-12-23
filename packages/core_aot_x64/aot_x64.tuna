@@ -2562,6 +2562,7 @@ def emit_safepoint_gc cur_id env acc lid =
   if n == 0 then <acc, lid>
   else
     let skip_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes lid in
+    let gc_lbl = skip_lbl ++ "_g" in
     let rec push_roots xs idx a =
       match xs with
       | [] -> a
@@ -2590,8 +2591,13 @@ def emit_safepoint_gc cur_id env acc lid =
       x_mov_abs64 r10 "_aot_call_depth";
       x_load_disp rax r10 0;
       x_cmp_ri rax 1; x_jnz skip_lbl;
+      x_mov_abs64 r10 "_gc_stress_enabled";
+      x_load_disp rax r10 0;
+      x_test_rr rax rax;
+      x_jnz gc_lbl;
       x_load_disp rax r15 vm_off_top;
       x_cmp_ri rax 2097152; x_jl skip_lbl;
+      x_label gc_lbl;
       x_load_disp r9 r15 vm_off_sp;
       x_mov_rr rax r9; x_add_ri rax n;
       x_load_disp rcx r15 vm_off_k_cap;

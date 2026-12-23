@@ -1,0 +1,47 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+vm=${1:-"$PWD/bin/tcvm"}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+cat > "$work/gc.tuna" <<'TUNA'
+export def result _ = 42
+
+def rec count_down n =
+  match n == 0 with
+  | true -> 0
+  | false -> count_down (n - 1)
+
+spec result "GC environment control smoke package."
+  status implemented
+  caps []
+  accept "counts down" = count_down 100 == 0
+TUNA
+
+env -i "$vm" pack --no-stdlib --toolchain "$PWD/seed" test/gc 0.1.0 \
+  "$work/gc.tuna" "$work/gc.tpack" >/dev/null
+
+env -i TCVM_GC_MODE=0 TCVM_GC_STATS=1 TCVM_GC_STRESS=1 \
+  "$vm" verify "$work/gc.tpack" > "$work/out" 2> "$work/err"
+grep -Fx 'PASS counts down' "$work/err"
+grep -Eq '^gc mode=0 full=[0-9]+ minor=0 top=[0-9]+ cap=[0-9]+$' "$work/err"
+[[ $(grep -c '^gc mode=0 ' "$work/err") -gt 10 ]]
+
+env -i TCVM_GC_MODE=2 TCVM_GC_STATS=1 TCVM_GC_STRESS=1 \
+  "$vm" verify "$work/gc.tpack" > "$work/out2" 2> "$work/err2"
+grep -Fx 'PASS counts down' "$work/err2"
+grep -Eq '^gc mode=2 full=[0-9]+ minor=[0-9]+ top=[0-9]+ cap=[0-9]+$' "$work/err2"
+[[ $(grep -c '^gc mode=2 ' "$work/err2") -gt 10 ]]
+
+env -i TCVM_GC_MODE=1 TCVM_GC_STATS=1 TCVM_GC_STRESS=1 \
+  "$vm" verify "$work/gc.tpack" > "$work/out3" 2> "$work/err3"
+grep -Eq '^gc mode=1 ' "$work/err3"
+
+env -i "$vm" verify "$work/gc.tpack" > "$work/out4" 2> "$work/err4"
+if grep -q '^gc ' "$work/err4"; then
+  echo 'unexpected gc trace without TCVM_GC_STATS' >&2
+  exit 1
+fi
+
+echo 'Native GC control checks passed'

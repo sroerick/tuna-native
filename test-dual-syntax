@@ -1,0 +1,153 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# 1. An S-expression package compiles, passes its spec, builds, and runs.
+cat > "$work/hello.sx.tuna" <<'TUNA'
+; Lisp-style hello.
+(import "core/std" (bytes_trim))
+(export def main (name) (++ "hello, " (bytes_trim name)))
+
+(spec main "Greet a named caller."
+  (status implemented)
+  (caps)
+  (accept "trim" (== (main " Tuna ") "hello, Tuna")))
+TUNA
+bin/tuna pack app/dual-hello "$work/hello.sx.tuna" "$work/hello.tpack" > "$work/hello.out"
+grep -q '(name "app/dual-hello")' "$work/hello.out"
+bin/tuna verify "$work/hello.tpack" > "$work/verify.out" 2> "$work/verify.err"
+grep -Fx 'PASS trim' "$work/verify.err"
+bin/tuna build "$work/hello.sx.tuna" "$work/hello"
+[[ $("$work/hello" " world ") == 'hello, world' ]]
+
+# 2. The type checker reads both surfaces identically.
+cat > "$work/check.ml.tuna" <<'TUNA'
+export def add_one n = n + 1
+export def identity x = x
+export def polymorphic = identity "hello"
+TUNA
+cat > "$work/check.sx.tuna" <<'TUNA'
+(export def add_one (n) (+ n 1))
+(export def identity (x) x)
+(export def polymorphic () (identity "hello"))
+TUNA
+bin/tuna check "$work/check.ml.tuna" > "$work/check.ml.types"
+bin/tuna check "$work/check.sx.tuna" > "$work/check.sx.types"
+cmp "$work/check.ml.types" "$work/check.sx.types"
+
+# 3. The performance analyzer accepts the Lisp surface.
+bin/tuna perf --strict "$work/hello.sx.tuna" > "$work/hello.perf"
+grep -E 'findings=0 high=0 warn=0' "$work/hello.perf"
+
+# 4. Both surfaces pack to the same content-addressed tree.
+cat > "$work/parity.ml.tuna" <<'TUNA'
+import "core/std" [bytes_trim]
+
+def rec sum_positive xs =
+  match xs with
+  | [] -> 0
+  | h :: t when h > 0 -> h + sum_positive t
+  | _ :: t -> sum_positive t
+
+def classify res =
+  match res with
+  | <"ok" |> -> 200
+  | <"ok" | _> -> 200
+  | <"err" | "not_found"> -> 404
+  | <"err" | _> -> 500
+  | _ -> 400
+
+def helpers x =
+  let y = x + 1 in
+  let <a, b> = <y, 2> in
+  let cfg = { host = "local"; port = a + b } in
+  let items = [cfg.port; y; 3] in
+  let tag = <"tag" | x, y> in
+  let n = (fn z -> z + x) 2 in
+  let c =
+    cond
+    | x == 0 -> 10
+    | x == 1 -> 20
+    | _ -> 30
+  in
+  let chain = [1; 2; 3] in
+  let head =
+    match chain with
+    | h :: _ :: _ -> h
+    | _ -> 0
+  in
+  let neg = -x in
+  let s = "a\n\x41" in
+  prim("bytes.len", s) + cfg.port + n + c + head + neg + bytes_trim " x "
+
+def use_try x =
+  let? y = (if x > 0 then <"ok" | x> else <"err" | <>>) in
+  y * 2
+
+def cons_chain a b c = a :: b :: c
+
+def use_and_or a b = (a && b) || not a
+
+spec use_try "Success passthrough."
+  status implemented
+  caps []
+  accept "positive" = use_try 2 == 4
+TUNA
+cat > "$work/parity.sx.tuna" <<'TUNA'
+(import "core/std" (bytes_trim))
+
+(def rec sum_positive (xs)
+  (match xs
+    ((list) 0)
+    ((cons h t) when (> h 0) (+ h (sum_positive t)))
+    ((cons _ t) (sum_positive t))))
+
+(def classify (res)
+  (match res
+    ((rose ok) 200)
+    ((rose ok _) 200)
+    ((rose err "not_found") 404)
+    ((rose err _) 500)
+    (_ 400)))
+
+(def helpers (x)
+  (let y (+ x 1)
+    (let-pat (fork a b) (fork y 2)
+      (let cfg (record (host "local") (port (+ a b)))
+        (let items (list (field cfg port) y 3)
+          (let tag (rose "tag" x y)
+            (let n ((fn (z) (+ z x)) 2)
+              (let c (cond ((== x 0) 10) ((== x 1) 20) (else 30))
+                (let chain (list 1 2 3)
+                  (let head (match chain ((cons h (cons _ _)) h) (_ 0))
+                    (let neg (- x)
+                      (let s "a\n\x41"
+                        (+ (prim "bytes.len" s) (field cfg port) n c head neg
+                           (bytes_trim " x "))))))))))))))
+
+(def use_try (x)
+  (let? y (if (> x 0) (rose ok x) (rose err ()))
+    (* y 2)))
+
+(def cons_chain (a b c) (:: a b c))
+
+(def use_and_or (a b) (or (and a b) (not a)))
+
+(spec use_try "Success passthrough."
+  (status implemented)
+  (caps)
+  (accept "positive" (== (use_try 2) 4)))
+TUNA
+pack_root() {
+  local src=$1 out=$2
+  bin/tuna pack app/dual-parity "$src" "$out" | sed -n 's/.*(root_hash "\([0-9a-f]*\)").*/\1/p'
+}
+ml_root=$(pack_root "$work/parity.ml.tuna" "$work/parity.ml.tpack")
+sx_root=$(pack_root "$work/parity.sx.tuna" "$work/parity.sx.tpack")
+[[ -n $ml_root && $ml_root == "$sx_root" ]]
+bin/tuna verify "$work/parity.sx.tpack" > "$work/parity.out" 2> "$work/parity.err"
+grep -Fx 'PASS positive' "$work/parity.err"
+
+echo 'Dual surface syntax tests passed'

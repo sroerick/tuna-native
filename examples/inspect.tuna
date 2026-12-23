@@ -1,0 +1,20 @@
+-- Pause a computation as a tree, then branch the same paused state
+-- by delivering two different values to its pending host operation.
+
+def guest _ = prim("host.now_ns", <>) + 1
+
+def deliver v state =
+  match state with
+  | <"vm" | "pending", _, _, stack, dirty> ->
+      <"vm" | "deliver", v, <>, stack, dirty>
+  | _ -> state
+
+def finish state =
+  match prim("tree.step", 1000, state) with
+  | <"vm" | "normal", v, _, _, _> -> prim("int.to_bytes", v)
+  | <"vm" | mode, _, _, _, _> -> "stopped: " ++ mode
+  | _ -> "invalid state"
+
+export def main _ =
+  let paused = prim("tree.step", 100, <"vm" | "run", guest, <>, <>, <>>) in
+  finish (deliver 41 paused) ++ " / " ++ finish (deliver 99 paused)
