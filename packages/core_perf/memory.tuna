@@ -1,0 +1,221 @@
+-- Static allocation sites for tuna perf --memory. Only definition bodies
+-- count. The parser discards comments, resolves precedence and decodes bytes.
+import "core/source_check_parse" [parse_source_items]
+import "core/std" [
+  bytes_join, bytes_slice_from, bytes_starts_with, bytes_to_int, int_to_bytes,
+  kv_del, kv_get, list_fold, list_len, list_mem, list_rev
+]
+
+def known = ["bytes_slice"; "list_append"; "kv_set"]
+
+def add_import env sym =
+  match sym with
+  | <name, alias> when list_mem name known -> <alias, name> :: env
+  | _ -> env
+
+def imports items =
+  let add env item =
+    match item with
+    | <"import" | "core/std", []> ->
+        list_fold (fn m k -> <k, k> :: m) env known
+    | <"import" | "core/std", syms> -> list_fold add_import env syms
+    | _ -> env
+  in
+  let hide env item =
+    match item with
+    | <"def" | name, _, _, _, _> -> kv_del name env
+    | _ -> env
+  in
+  list_fold hide (list_fold add [] items) items
+
+-- A scope tracks visible stdlib aliases and the current recursive function.
+-- Stop crediting a recursive accumulator if its binding is shadowed.
+def bind scope name =
+  let <env, loop> = scope in
+  let next = match loop with
+    | <f, params> when name == f || list_mem name params -> <>
+    | _ -> loop
+  in
+  <kv_del name env, next>
+
+def rec bind_pat scope pat =
+  match pat with
+  | <"p_var" | name> -> bind scope name
+  | <"p_fork" | a, b> -> bind_pat (bind_pat scope a) b
+  | <"p_cons" | a, b> -> bind_pat (bind_pat scope a) b
+  | <"p_stem" | x> -> bind_pat scope x
+  | <"p_list" | xs> -> list_fold bind_pat scope xs
+  | <"p_rose" | _, xs> -> list_fold bind_pat scope xs
+  | _ -> scope
+
+def fn_scope scope name recursive params =
+  let <env, _> = list_fold bind scope params in
+  <env, if recursive && not (list_mem name params) then <name, params> else <>>
+
+def std_name scope name =
+  let <env, _> = scope in
+  match kv_get name env with
+  | <"some" | k> -> k
+  | _ -> ""
+
+-- Unroll curried arguments once. Partial applications are not calls.
+def rec application e args =
+  match e with
+  | <"e_app" | f, a> -> application f (a :: args)
+  | _ -> <e, args>
+
+def slice_site args width =
+  match args with
+  | [<"e_var" | _>; _; <"e_num" | n>] when n > 0 && n == width -> #candidate
+  | _ -> #slice
+
+def app_site scope name args width =
+  match args with
+  | [_; _; _] ->
+      (match std_name scope name with
+       | "bytes_slice" -> slice_site args width
+       | "kv_set" -> #update
+       | _ -> <>)
+  | [_; _] when std_name scope name == "list_append" -> #append
+  | _ -> <>
+
+-- A recursive argument of the form go ... (acc ++ part) or
+-- go ... (list_append acc part) copies the growing prefix on every step.
+def copies_param scope param arg =
+  match arg with
+  | <"e_binop" | "++", <"e_var" | v>, _> -> v == param
+  | <"e_prim" | "bytes.concat", [<"e_var" | v>; _]> -> v == param
+  | <"e_app" | <"e_app" | <"e_var" | f>, <"e_var" | v>>, _> ->
+      v == param && std_name scope f == "list_append"
+  | _ -> false
+
+def growth_sites scope name args acc =
+  let <_, loop> = scope in
+  let rec go ps xs out =
+    match <ps, xs> with
+    | <p :: more, a :: rest> ->
+        go more rest (if copies_param scope p a then #growth :: out else out)
+    | _ -> out
+  in
+  match loop with
+  | <f, params> when f == name && list_len args == list_len params -> go params args acc
+  | _ -> acc
+
+def visit_arm visit scope acc arm =
+  let <"arm" | pat, guard, body> = arm in
+  let inner = bind_pat scope pat in
+  let prev = match guard with | <g> -> visit inner 0 g acc | _ -> acc in
+  visit inner 0 body prev
+
+def visit_app visit scope width e acc =
+  let <head, args> = application e [] in
+  let prev = match head with
+    | <"e_var" | name> ->
+        let out = growth_sites scope name args acc in
+        let site = app_site scope name args width in
+        if site == <> then out else site :: out
+    | _ -> visit scope 0 head acc
+  in
+  list_fold (fn a x -> visit scope 0 x a) prev args
+
+-- Only a direct comparison can pass a nonzero literal width to its left child.
+def rec visit scope width e acc =
+  let one x a = visit scope 0 x a in
+  let many xs a = list_fold (fn out x -> one x out) a xs in
+  match e with
+  | <"e_binop" | op, lhs, rhs> ->
+      let w = match rhs with
+        | <"e_str" | lit> when op == "==" || op == "!=" -> prim("bytes.len", lit)
+        | _ -> 0
+      in
+      one rhs (visit scope w lhs (if op == "++" then #concat :: acc else acc))
+  | <"e_app" | _, _> -> visit_app visit scope width e acc
+  | <"e_prim" | "bytes.slice", args> -> many args (slice_site args width :: acc)
+  | <"e_prim" | "bytes.concat", args> -> many args (#concat :: acc)
+  | <"e_prim" | _, args> -> many args acc
+  | <"e_let" | name, recursive, params, value, body> ->
+      let inner = bind scope name in
+      let rhs = if recursive || params != [] then fn_scope inner name recursive params else scope in
+      visit inner 0 body (visit rhs 0 value acc)
+  | <"e_let_pat" | pat, v, body> -> visit (bind_pat scope pat) 0 body (one v acc)
+  | <"e_let_try" | pat, v, body> -> visit (bind_pat scope pat) 0 body (one v acc)
+  | <"e_fn" | params, body> -> visit (fn_scope scope "" false params) 0 body acc
+  | <"e_match" | scrut, arms> -> list_fold (visit_arm visit scope) (one scrut acc) arms
+  | <"e_record" | []> -> acc
+  | <"e_record" | fields> ->
+      list_fold (fn a field -> let <_, v> = field in one v a) (#record :: acc) fields
+  | <"e_cons" | h, t> -> one t (one h (#list :: acc))
+  | <"e_list" | []> -> acc
+  | <"e_list" | xs> -> many xs (#list :: acc)
+  | <"e_rose" | _, xs> -> many xs (#tree :: acc)
+  | <"e_fork" | a, b> -> one b (one a (#tree :: acc))
+  | <"e_stem" | x> -> one x (#tree :: acc)
+  | <"e_field" | x, _> -> one x acc
+  | <"e_neg" | x> -> one x acc
+  | <"e_not" | x> -> one x acc
+  | _ -> acc
+
+def keys = [#candidate; #slice; #concat; #append; #update; #list; #record; #tree; #growth]
+
+def counts sites =
+  let count key = list_fold (fn n k -> if k == key then n + 1 else n) 0 sites in
+  let rec go ks =
+    match ks with | [] -> [] | k :: rest -> count k :: go rest
+  in
+  go keys
+
+def rec plus xs ys =
+  match <xs, ys> with
+  | <x :: a, y :: b> -> (x + y) :: plus a b
+  | _ -> []
+
+def format_counts ns =
+  let rec go ks xs =
+    match <ks, xs> with
+    | <k :: a, x :: b> -> " " ++ k ++ "=" ++ int_to_bytes x ++ go a b
+    | _ -> ""
+  in
+  go keys ns
+
+def report items =
+  let env = imports items in
+  let rec go remaining total high lines =
+    match remaining with
+    | [] ->
+        let status = if high then "high\n" else "ok\n" in
+        status ++ bytes_join "" (list_rev lines) ++ "summary memory" ++ format_counts total
+    | <"def" | name, _, recursive, params, body> :: rest ->
+        let scope = fn_scope (<env, <>>) name recursive params in
+        let sites = visit scope 0 body [] in
+        if sites == [] then go rest total high lines
+        else
+          let ns = counts sites in
+          let risk = list_mem #growth sites in
+          let tag = if risk then " [HIGH COPY-GROWTH]" else "" in
+          let line = "  memory " ++ name ++ format_counts ns ++ tag ++ "\n" in
+          go rest (plus total ns) (high || risk) (line :: lines)
+    | _ :: rest -> go rest total high lines
+  in
+  go items (counts []) false []
+
+export def memory_source src =
+  match parse_source_items src with
+  | <"ok" | items> -> report items
+  | <"err" | msg> -> "error\n" ++ msg
+  | _ -> "error\ninvalid source"
+
+def read_chunks n =
+  let rec go i acc =
+    if i >= n then memory_source (bytes_join "" (list_rev acc))
+    else match prim("host.env_get", "TUNA_C_" ++ int_to_bytes i) with
+         | <true, chunk> -> go (i + 1) (chunk :: acc)
+         | _ -> "error\nmissing input chunk"
+  in
+  go 0 []
+
+export def main arg =
+  if bytes_starts_with "@chunks:" arg then
+    match bytes_to_int (bytes_slice_from arg 8) with
+    | <"some" | n> -> read_chunks n
+    | _ -> "error\ninvalid input chunks"
+  else memory_source arg

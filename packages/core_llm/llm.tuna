@@ -1,0 +1,1193 @@
+-- core/llm: Pure Tuna Multi-Provider LLM Wire Client (Anthropic, OpenAI, Ollama, Gemini).
+-- Imports core/std + core/json; Law-2 secret vault isolation ($VAULT:<key>).
+-- Pure request building & response parsing are caps []; call_llm / call_llm_turn are caps [http].
+--
+-- Config:       <"llm_cfg" | wire, base_url, model, key_name, max_tokens>
+-- Simple Req:   <"llm_req" | system_prompt, [ <"msg" | role, content>; ... ]>
+-- Simple Resp:  <"ok" | text, model, in_tokens, out_tokens> | <"err" | msg>
+--
+-- Turn Req:     <"llm_turn_req" | sys_blocks, tools, msgs>
+--   sys_blk:    <"sys_blk" | text, cached>
+--   tool_def:   <"tool_def" | name, description, schema_json>
+--   msg:        <"msg" | role, content> | <"msg_blocks" | role, [ block; ... ]>
+--   block:      <"text" | s>
+--             | <"tool_use" | id, name, input_json>
+--             | <"tool_result" | id, content, is_error>
+-- Turn Resp:    <"ok" | <"llm_resp" | model, stop_reason, blocks, usage>>
+--             | <"err" | <"llm_err" | kind, http_code, msg>>
+--   usage:      <"usage" | in_tokens, out_tokens, cache_read, cache_write>
+
+import "core/std" [list_map, list_concat, list_append, list_any, list_fold, list_rev, kv_get, kv_set, bytes_ends_with, bytes_starts_with, bytes_contains, bytes_trim, bytes_join, bytes_slice, bytes_slice_from, bytes_split, bytes_len]
+import "core/json" [json_encode, json_parse, json_get, json_as_str, json_as_int, json_as_arr, json_as_obj]
+
+spec build_request
+  "Pure multi-provider LLM wire request builder with Law-2 $VAULT header refs (caps [])."
+  status implemented
+  caps []
+  accept "builds Anthropic request with $VAULT header and ephemeral prompt cache" =
+    let cfg = <"llm_cfg" | "anthropic", "https://api.anthropic.com/", "claude-sonnet-4-20250514", "ANTHROPIC_API_KEY", 1024> in
+    let req = <"llm_req" | "You are helpful.", [ <"msg" | "user", "hi"> ]> in
+    match build_request cfg req with
+    | <"ok" | url, hdrs, body> ->
+        url == "https://api.anthropic.com/v1/messages"
+        && (match json_parse body with
+            | <"ok" | obj> ->
+                json_as_str (json_get "model" obj) == <"some" | "claude-sonnet-4-20250514">
+                && json_as_int (json_get "max_tokens" obj) == <"some" | 1024>
+            | _ -> false)
+    | _ -> false
+  accept "builds OpenAI, Ollama, and Gemini requests" =
+    let req = <"llm_req" | "sys", [ <"msg" | "user", "hello"> ]> in
+    let ok_oai =
+      match build_request (<"llm_cfg" | "openai", "https://api.openai.com", "gpt-4o-mini", "OPENAI_AUTH", 512>) req with
+      | <"ok" | url, _, _> -> url == "https://api.openai.com/v1/chat/completions"
+      | _                  -> false
+    in
+    let ok_oll =
+      match build_request (<"llm_cfg" | "ollama", "http://127.0.0.1:11434", "llama3.2", "", 512>) req with
+      | <"ok" | url, _, _> -> url == "http://127.0.0.1:11434/api/chat"
+      | _                  -> false
+    in
+    let ok_gem =
+      match build_request (<"llm_cfg" | "gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-flash", "GEMINI_API_KEY", 512>) req with
+      | <"ok" | url, _, _> ->
+          url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+      | _ -> false
+    in
+    ok_oai && ok_oll && ok_gem
+  accept "rejects missing vault key for Anthropic loudly" =
+    let cfg = <"llm_cfg" | "anthropic", "https://api.anthropic.com", "claude-sonnet-4-20250514", "", 256> in
+    let req = <"llm_req" | "sys", []> in
+    match build_request cfg req with
+    | <"err" | _> -> true
+    | _           -> false
+
+spec parse_response
+  "Pure multi-provider LLM JSON response parser and error extractor (caps [])."
+  status implemented
+  caps []
+  accept "parses Anthropic, OpenAI, Ollama, and Gemini 200 responses" =
+    let ant = "{\"model\":\"claude-sonnet-4\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}" in
+    let oai = "{\"model\":\"gpt-4o-mini\",\"choices\":[{\"message\":{\"content\":\"hi there\"}}],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":3}}" in
+    let oll = "{\"model\":\"llama3.2\",\"message\":{\"content\":\"local\"},\"prompt_eval_count\":4,\"eval_count\":2}" in
+    let gem = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"gem\"}]}}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":1}}" in
+    parse_response "anthropic" "m" 200 ant == <"ok" | "hello", "claude-sonnet-4", 10, 5>
+    && parse_response "openai" "m" 200 oai == <"ok" | "hi there", "gpt-4o-mini", 8, 3>
+    && parse_response "ollama" "m" 200 oll == <"ok" | "local", "llama3.2", 4, 2>
+    && parse_response "gemini" "m" 200 gem == <"ok" | "gem", "m", 7, 1>
+  accept "surfaces non-2xx HTTP error message cleanly" =
+    let err_body = "{\"error\":{\"message\":\"rate limit exceeded\"}}" in
+    match parse_response "anthropic" "m" 429 err_body with
+    | <"err" | msg> -> msg == "HTTP 429: rate limit exceeded"
+    | _             -> false
+
+spec build_turn_request
+  "Pure structured turn request builder with multi-breakpoint caching and tool schemas (caps [])."
+  status implemented
+  caps []
+  accept "builds Anthropic turn request with cached/uncached system blocks and tools" =
+    let cfg = <"llm_cfg" | "anthropic", "https://api.anthropic.com", "claude-sonnet-4", "ANTHROPIC_API_KEY", 2048> in
+    let schema = <"jobj" | [ <"type", <"jstr" | "object">> ]> in
+    let req = <"llm_turn_req" |
+      [ <"sys_blk" | "frozen", true>; <"sys_blk" | "live", false> ],
+      [ <"tool_def" | "read_note", "Read a note", schema> ],
+      [ <"msg" | "user", "check">;
+        <"msg_blocks" | "assistant", [ <"tool_use" | "t1", "read_note", <"jobj" | []>> ]>;
+        <"msg_blocks" | "user", [ <"tool_result" | "t1", "ok", false> ]> ]> in
+    match build_turn_request cfg req with
+    | <"ok" | url, _, body> ->
+        url == "https://api.anthropic.com/v1/messages"
+        && bytes_contains body "\"text\":\"frozen\",\"cache_control\":{\"type\":\"ephemeral\"}"
+        && bytes_contains body "{\"type\":\"text\",\"text\":\"live\"}"
+        && bytes_contains body "\"name\":\"read_note\""
+        && bytes_contains body "\"type\":\"tool_use\""
+        && bytes_contains body "\"tool_use_id\":\"t1\""
+    | _ -> false
+  accept "builds OpenAI turn request with tools and tool results" =
+    let schema = <"jobj" | [ <"type", <"jstr" | "object">> ]> in
+    let req = <"llm_turn_req" |
+      [ <"sys_blk" | "sys", true> ],
+      [ <"tool_def" | "ping", "Ping", schema> ],
+      [ <"msg" | "user", "go">;
+        <"msg_blocks" | "assistant", [ <"tool_use" | "c1", "ping", <"jobj" | []>> ]>;
+        <"msg_blocks" | "user", [ <"tool_result" | "c1", "pong", false> ]> ]> in
+    match <build_turn_request (<"llm_cfg" | "openai", "https://api.openai.com", "gpt-4o", "OPENAI_AUTH", 512>) req,
+           build_turn_request (<"llm_cfg" | "openai", "https://api.openai.com", "gpt-4o", "OPENAI_AUTH", 0>) req,
+           build_turn_request (<"llm_cfg" | "openai", "http://192.168.5.1:8224", "hf:thinkingmachines/Inkling-2-Mini", "GOMODEL_API_KEY", 512>) req> with
+    | << "ok" | _, _, body>, <"ok" | _, _, body0>, <"ok" | _, _, body_i>> ->
+        bytes_contains body "\"max_tokens\":512"
+        && bytes_contains body "\"type\":\"function\""
+        && bytes_contains body "\"tool_calls\""
+        && bytes_contains body "\"tool_call_id\":\"c1\""
+        && not (bytes_contains body0 "\"max_tokens\"")
+        && bytes_contains body_i "\"reasoning_effort\":\"low\""
+        && not (bytes_contains body "\"reasoning_effort\"")
+    | _ -> false
+  accept "builds Ollama and Gemini turn requests with tools and tool results" =
+    let schema = <"jobj" | [ <"type", <"jstr" | "object">> ]> in
+    let req = <"llm_turn_req" |
+      [ <"sys_blk" | "sys", true> ],
+      [ <"tool_def" | "ping", "Ping", schema> ],
+      [ <"msg" | "user", "go">;
+        <"msg_blocks" | "assistant", [ <"tool_use" | "c1", "ping", <"jobj" | []>> ]>;
+        <"msg_blocks" | "user", [ <"tool_result" | "c1", "pong", false> ]> ]> in
+    let ok_oll =
+      match build_turn_request (<"llm_cfg" | "ollama", "http://127.0.0.1:11434", "llama3.2", "", 512>) req with
+      | <"ok" | url, _, body> ->
+          url == "http://127.0.0.1:11434/api/chat"
+          && bytes_contains body "\"stream\":false"
+          && bytes_contains body "\"tools\""
+      | _ -> false
+    in
+    let ok_gem =
+      match build_turn_request (<"llm_cfg" | "gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-flash", "GEMINI_API_KEY", 512>) req with
+      | <"ok" | _, _, body> ->
+          bytes_contains body "\"functionDeclarations\""
+          && bytes_contains body "\"functionCall\""
+          && bytes_contains body "\"functionResponse\""
+      | _ -> false
+    in
+    ok_oll && ok_gem
+
+spec parse_turn_response
+  "Pure structured turn response parser with tool_use blocks, cache usage, and error taxonomy (caps [])."
+  status implemented
+  caps []
+  accept "parses Anthropic tool_use and cache token usage" =
+    let body = "{\"model\":\"claude-sonnet-4\",\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"text\",\"text\":\"checking\"},{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"read_note\",\"input\":{\"id\":\"n1\"}}],\"usage\":{\"input_tokens\":100,\"output_tokens\":25,\"cache_read_input_tokens\":80,\"cache_creation_input_tokens\":20}}" in
+    let want_in = <"jobj" | [ <"id", <"jstr" | "n1">> ]> in
+    parse_turn_response "anthropic" "m" 200 body
+      == <"ok" | <"llm_resp" | "claude-sonnet-4", #tool_use,
+           [ <"text" | "checking">; <"tool_use" | "tu_1", "read_note", want_in> ],
+           <"usage" | 100, 25, 80, 20>>>
+  accept "parses OpenAI tool calls and cached tokens, ignoring reasoning" =
+    let oai = "{\"model\":\"gpt-4o\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"reasoning\":\"secret chain of thought\",\"tool_calls\":[{\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"ping\",\"arguments\":\"{\\\"x\\\":1}\"}}]}}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":30}}}" in
+    let want_arg = <"jobj" | [ <"x", <"jint" | 1>> ]> in
+    parse_turn_response "openai" "m" 200 oai
+      == <"ok" | <"llm_resp" | "gpt-4o", #tool_use, [ <"tool_use" | "tc_1", "ping", want_arg> ], <"usage" | 50, 10, 30, 0>>>
+  accept "parses Ollama and Gemini tool calls and cached tokens" =
+    let oll = "{\"model\":\"llama3.2\",\"done_reason\":\"stop\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"ping\",\"arguments\":{\"x\":1}}}]},\"prompt_eval_count\":12,\"eval_count\":4}" in
+    let gem = "{\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"ping\",\"args\":{\"x\":1}}}]}}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":5,\"cachedContentTokenCount\":15}}" in
+    let want_arg = <"jobj" | [ <"x", <"jint" | 1>> ]> in
+    parse_turn_response "ollama" "m" 200 oll
+      == <"ok" | <"llm_resp" | "llama3.2", #tool_use, [ <"tool_use" | "ping", "ping", want_arg> ], <"usage" | 12, 4, 0, 0>>>
+    && parse_turn_response "gemini" "m" 200 gem
+      == <"ok" | <"llm_resp" | "m", #tool_use, [ <"tool_use" | "ping", "ping", want_arg> ], <"usage" | 20, 5, 15, 0>>>
+  accept "classifies retryable vs fatal HTTP errors cleanly" =
+    let e429 = parse_turn_response "anthropic" "m" 429 "{\"error\":{\"message\":\"slow down\"}}" in
+    let e503 = parse_turn_response "openai" "m" 503 "unavailable" in
+    let e401 = parse_turn_response "anthropic" "m" 401 "{\"error\":{\"message\":\"bad key\"}}" in
+    e429 == <"err" | <"llm_err" | #rate_limit, 429, "slow down">>
+    && is_retryable_err e429
+    && is_retryable_err e503
+    && e401 == <"err" | <"llm_err" | #auth, 401, "bad key">>
+    && not (is_retryable_err e401)
+
+spec build_turn_stream_request
+  "Pure streaming turn request builder with Bearer $VAULT header support (caps [])."
+  status implemented
+  caps []
+  accept "builds OpenAI stream request with include_usage and Bearer $VAULT for _API_KEY and bearer: keys" =
+    let req = <"llm_turn_req" | [ <"sys_blk" | "sys", true> ], [], [ <"msg" | "user", "hi"> ]> in
+    let c1 = <"llm_cfg" | "openai", "https://api.synthetic.new", "m1", "SYNTHETIC_API_KEY", 0> in
+    let c2 = <"llm_cfg" | "openai", "http://127.0.0.1:8080", "m2", "bearer:CUSTOM_TOK", 256> in
+    match <build_turn_stream_request c1 req, build_turn_stream_request c2 req> with
+    | << "ok" | _, h1, b1>, <"ok" | _, h2, b2>> ->
+        bytes_contains b1 "\"stream\":true"
+        && bytes_contains b1 "\"include_usage\":true"
+        && not (bytes_contains b1 "\"max_tokens\"")
+        && kv_get "Authorization" h1 == <"some" | "Bearer $VAULT:SYNTHETIC_API_KEY">
+        && kv_get "Authorization" h2 == <"some" | "Bearer $VAULT:CUSTOM_TOK">
+        && bytes_contains b2 "\"max_tokens\":256"
+    | _ -> false
+  accept "builds Anthropic stream request and delegates Ollama/Gemini cleanly" =
+    let req = <"llm_turn_req" | [], [], [ <"msg" | "user", "hi"> ]> in
+    let ca = <"llm_cfg" | "anthropic", "https://api.anthropic.com", "claude-sonnet-4", "ANTHROPIC_API_KEY", 512> in
+    let co = <"llm_cfg" | "ollama", "http://127.0.0.1:11434", "llama3.2", "", 512> in
+    match <build_turn_stream_request ca req, build_turn_stream_request co req> with
+    | << "ok" | u_a, _, b_a>, <"ok" | u_o, _, b_o>> ->
+        u_a == "https://api.anthropic.com/v1/messages"
+        && bytes_contains b_a "\"stream\":true"
+        && u_o == "http://127.0.0.1:11434/api/chat"
+        && bytes_contains b_o "\"stream\":false"
+    | _ -> false
+
+spec parse_sse_turn_response
+  "Pure SSE streaming turn response parser for OpenAI and Anthropic wires (caps [])."
+  status implemented
+  caps []
+  accept "parses OpenAI SSE chunks with streamed text, multi-chunk tool_calls, null usage, and final usage" =
+    let chunks = [
+      "data: {\"id\":\"1\",\"model\":\"m-stream\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"finish_reason\":null}],\"usage\":null}\n";
+      "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo \",\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"mod_patch\",\"arguments\":\"{\\\"name\\\"\"}}]},\"finish_reason\":null}]}\n";
+      "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\":\\\"x\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
+      "data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":16}}}\n";
+      "data: [DONE]\n"
+    ] in
+    let want_arg = <"jobj" | [ <"name", <"jstr" | "x">> ]> in
+    parse_sse_chunks_response "openai" "m" 200 chunks
+      == <"ok" | <"llm_resp" | "m-stream", #tool_use, [ <"text" | "Hello">; <"tool_use" | "tc_1", "mod_patch", want_arg> ], <"usage" | 40, 12, 16, 0>>>
+  accept "ignores OpenAI reasoning fields when content is empty" =
+    let sse = "data: {\"model\":\"r1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\ndata: [DONE]\n" in
+    let tc = "data: {\"model\":\"r2\",\"choices\":[{\"delta\":{\"reasoning\":\"plan\",\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"function\":{\"name\":\"ping\",\"arguments\":\"{\\\"x\\\":1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\ndata: [DONE]\n" in
+    let want_arg = <"jobj" | [ <"x", <"jint" | 1>> ]> in
+    parse_sse_turn_response "openai" "m" 200 sse
+      == <"err" | <"llm_err" | #parse, 200, "openai sse returned empty message (finish_reason=stop)">>
+    && parse_sse_turn_response "openai" "m" 200 tc
+      == <"ok" | <"llm_resp" | "r2", #tool_use, [ <"tool_use" | "t1", "ping", want_arg> ], <"usage" | 0, 0, 0, 0>>>
+  accept "parses Anthropic SSE text and input_json_delta tool_use with cache usage" =
+    let sse =
+      "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":80,\"cache_read_input_tokens\":50,\"cache_creation_input_tokens\":10}}}\n\n"
+      ++ "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n"
+      ++ "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"o\"}}\n"
+      ++ "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"k \"}}\n"
+      ++ "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_9\",\"name\":\"echo\",\"input\":{}}}\n"
+      ++ "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"text\\\":\"}}\n"
+      ++ "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"yo\\\"}\"}}\n"
+      ++ "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}\n"
+      ++ "data: {\"type\":\"message_stop\"}\n"
+    in
+    let want_arg = <"jobj" | [ <"text", <"jstr" | "yo">> ]> in
+    parse_sse_turn_response "anthropic" "m" 200 sse
+      == <"ok" | <"llm_resp" | "claude-sonnet-4", #tool_use, [ <"text" | "ok">; <"tool_use" | "tu_9", "echo", want_arg> ], <"usage" | 80, 9, 50, 10>>>
+  accept "falls back to JSON turn parser when non-SSE and classifies HTTP errors" =
+    let oai = "{\"model\":\"gpt-4o\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"plain\"}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}" in
+    let err = parse_sse_chunks_response "openai" "m" 429 [ "{\"error\":{\"message\":\"rl\"}}" ] in
+    parse_sse_turn_response "openai" "m" 200 oai
+      == <"ok" | <"llm_resp" | "gpt-4o", #end_turn, [ <"text" | "plain"> ], <"usage" | 5, 2, 0, 0>>>
+    && err == <"err" | <"llm_err" | #rate_limit, 429, "rl">>
+
+spec call_llm
+  "Executes multi-provider LLM call via http.fetch with Law-2 $VAULT secret injection."
+  status implemented
+  caps [http]
+
+spec call_llm_turn
+  "Executes structured multi-provider LLM turn call via http.fetch with Law-2 $VAULT secret injection."
+  status implemented
+  caps [http]
+
+-- --- 1. Provider Defaults & Error Classification ---
+
+export def default_base_url wire =
+  match wire with
+  | "anthropic" -> "https://api.anthropic.com"
+  | "openai"    -> "https://api.openai.com/v1"
+  | "ollama"    -> "http://127.0.0.1:11434"
+  | "gemini"    -> "https://generativelanguage.googleapis.com"
+  | _           -> "https://api.openai.com/v1"
+
+export def default_model wire =
+  match wire with
+  | "anthropic" -> "claude-sonnet-4-20250514"
+  | "openai"    -> "gpt-4o-mini"
+  | "ollama"    -> "llama3.2"
+  | "gemini"    -> "gemini-2.5-flash"
+  | _           -> "gpt-4o-mini"
+
+export def default_key_name wire =
+  match wire with
+  | "anthropic" -> "ANTHROPIC_API_KEY"
+  | "openai"    -> "OPENAI_AUTH"
+  | "ollama"    -> ""
+  | "gemini"    -> "GEMINI_API_KEY"
+  | _           -> "OPENAI_AUTH"
+
+export def classify_http_error code msg =
+  let kind =
+    match code == 429 with
+    | true -> #rate_limit
+    | false ->
+        (match code == 0 || code == 408 || code == 504 with
+         | true -> #timeout
+         | false ->
+             (match code >= 500 with
+              | true -> #server
+              | false ->
+                  (match code == 401 || code == 403 with
+                   | true -> #auth
+                   | false -> #bad_request)))
+  in
+  <"llm_err" | kind, code, msg>
+
+export def is_retryable_err err =
+  match err with
+  | <"err" | <"llm_err" | #rate_limit, _, _>> -> true
+  | <"err" | <"llm_err" | #server, _, _>>     -> true
+  | <"err" | <"llm_err" | #timeout, _, _>>    -> true
+  | <"llm_err" | #rate_limit, _, _>           -> true
+  | <"llm_err" | #server, _, _>               -> true
+  | <"llm_err" | #timeout, _, _>              -> true
+  | _                                         -> false
+
+-- --- 2. Shared Wire Helpers ---
+
+def trim_trailing_slash s =
+  let n = bytes_len s in
+  match n > 0 && bytes_ends_with "/" s with
+  | true  -> bytes_slice s 0 (n - 1)
+  | false -> s
+
+def openai_chat_url base =
+  match bytes_ends_with "/chat/completions" base with
+  | true  -> base
+  | false ->
+      (match bytes_ends_with "/v1" base with
+       | true  -> base ++ "/chat/completions"
+       | false -> base ++ "/v1/chat/completions")
+
+def sys_blk_text b =
+  match b with
+  | <"sys_blk" | txt, _> -> txt
+  | _ -> ""
+
+def join_sys_blocks blks =
+  bytes_join "\n\n" (list_map sys_blk_text blks)
+
+def maybe_field key val_opt rest =
+  match val_opt with
+  | <"some" | v> -> <key, v> :: rest
+  | _ -> rest
+
+def opt_list_field key xs rest =
+  match xs with
+  | [] -> rest
+  | _  -> <key, <"jarr" | xs>> :: rest
+
+def is_tool_use_blk b =
+  match b with
+  | <"tool_use" | _, _, _> -> true
+  | _ -> false
+
+def is_text_blk b =
+  match b with
+  | <"text" | _> -> true
+  | _ -> false
+
+def blk_text b =
+  match b with
+  | <"text" | s> -> s
+  | _ -> ""
+
+-- --- 3. Anthropic Turn Request Construction ---
+
+def ant_sys_blk_json b =
+  match b with
+  | <"sys_blk" | txt, true> ->
+      <"jobj" | [
+        <"type", <"jstr" | "text">>;
+        <"text", <"jstr" | txt>>;
+        <"cache_control", <"jobj" | [ <"type", <"jstr" | "ephemeral">> ]>>
+      ]>
+  | <"sys_blk" | txt, _> ->
+      <"jobj" | [ <"type", <"jstr" | "text">>; <"text", <"jstr" | txt>> ]>
+  | _ -> <"jobj" | []>
+
+def ant_tool_json t =
+  match t with
+  | <"tool_def" | name, desc, schema> ->
+      <"jobj" | [
+        <"name", <"jstr" | name>>;
+        <"description", <"jstr" | desc>>;
+        <"input_schema", schema>
+      ]>
+  | _ -> <"jobj" | []>
+
+def ant_block_json b =
+  match b with
+  | <"text" | s> ->
+      <"jobj" | [ <"type", <"jstr" | "text">>; <"text", <"jstr" | s>> ]>
+  | <"tool_use" | id, name, inp> ->
+      <"jobj" | [
+        <"type", <"jstr" | "tool_use">>;
+        <"id", <"jstr" | id>>;
+        <"name", <"jstr" | name>>;
+        <"input", inp>
+      ]>
+  | <"tool_result" | id, content, is_err> ->
+      <"jobj" | [
+        <"type", <"jstr" | "tool_result">>;
+        <"tool_use_id", <"jstr" | id>>;
+        <"content", <"jstr" | content>>;
+        <"is_error", <"jbool" | is_err>>
+      ]>
+  | _ -> <"jobj" | []>
+
+def ant_msg_json m =
+  match m with
+  | <"msg" | role, content> ->
+      <"jobj" | [ <"role", <"jstr" | role>>; <"content", <"jstr" | content>> ]>
+  | <"msg_blocks" | role, blocks> ->
+      <"jobj" | [ <"role", <"jstr" | role>>; <"content", <"jarr" | list_map ant_block_json blocks>> ]>
+  | _ -> <"jobj" | []>
+
+def ant_headers key_name =
+  [ <"Content-Type", "application/json">;
+    <"x-api-key", "$VAULT:" ++ key_name>;
+    <"anthropic-version", "2023-06-01"> ]
+
+def ant_body_json_stream stream_b model max_tokens req =
+  match req with
+  | <"llm_turn_req" | sys_blks, tools, msgs> ->
+      let eff_mt = match max_tokens > 0 with | true -> max_tokens | false -> 65536 in
+      let base = [
+        <"model", <"jstr" | model>>;
+        <"max_tokens", <"jint" | eff_mt>>;
+        <"messages", <"jarr" | list_map ant_msg_json msgs>>
+      ] in
+      let with_s = match stream_b with | true -> <"stream", <"jbool" | true>> :: base | false -> base in
+      let f1 = opt_list_field "tools" (list_map ant_tool_json tools) with_s in
+      json_encode (<"jobj" | opt_list_field "system" (list_map ant_sys_blk_json sys_blks) f1>)
+  | _ -> ""
+
+def ant_body_json model max_tokens req =
+  ant_body_json_stream false model max_tokens req
+
+def build_ant_turn_mode stream_b cfg req =
+  match cfg with
+  | <"llm_cfg" | _, base_url, model, key_name, max_tokens> ->
+      (match key_name == "" with
+       | true -> <"err" | <"llm_err" | #config, 0, "missing vault key_name for anthropic">>
+       | false ->
+           let url = trim_trailing_slash base_url ++ "/v1/messages" in
+           <"ok" | url, ant_headers key_name, ant_body_json_stream stream_b model max_tokens req>)
+  | _ -> <"err" | <"llm_err" | #config, 0, "expected llm_cfg">>
+
+def build_ant_turn cfg req =
+  build_ant_turn_mode false cfg req
+
+-- --- 4. OpenAI & Ollama Turn Request Construction ---
+
+def oai_tool_json t =
+  match t with
+  | <"tool_def" | name, desc, schema> ->
+      <"jobj" | [
+        <"type", <"jstr" | "function">>;
+        <"function", <"jobj" | [
+          <"name", <"jstr" | name>>;
+          <"description", <"jstr" | desc>>;
+          <"parameters", schema>
+        ]>>
+      ]>
+  | _ -> <"jobj" | []>
+
+def oai_tc_json encode_args b =
+  match b with
+  | <"tool_use" | id, name, inp> ->
+      let args_v = match encode_args with | true -> <"jstr" | json_encode inp> | false -> inp in
+      <"jobj" | [
+        <"id", <"jstr" | id>>;
+        <"type", <"jstr" | "function">>;
+        <"function", <"jobj" | [ <"name", <"jstr" | name>>; <"arguments", args_v> ]>>
+      ]>
+  | _ -> <"jobj" | []>
+
+def oai_collect_tcs encode_args blocks =
+  let rec go xs =
+    match xs with
+    | [] -> []
+    | b :: rest ->
+        (match is_tool_use_blk b with
+         | true -> oai_tc_json encode_args b :: go rest
+         | false -> go rest)
+  in
+  go blocks
+
+def oai_collect_text blocks =
+  let rec go xs =
+    match xs with
+    | [] -> []
+    | b :: rest ->
+        (match is_text_blk b with
+         | true -> blk_text b :: go rest
+         | false -> go rest)
+  in
+  bytes_join "\n" (go blocks)
+
+def oai_tool_results blocks =
+  let rec go xs =
+    match xs with
+    | [] -> []
+    | <"tool_result" | id, content, _> :: rest ->
+        <"jobj" | [
+          <"role", <"jstr" | "tool">>;
+          <"tool_call_id", <"jstr" | id>>;
+          <"content", <"jstr" | content>>
+        ]> :: go rest
+    | _ :: rest -> go rest
+  in
+  go blocks
+
+def oai_msg_list encode_args m =
+  match m with
+  | <"msg" | role, content> ->
+      [ <"jobj" | [ <"role", <"jstr" | role>>; <"content", <"jstr" | content>> ]> ]
+  | <"msg_blocks" | "assistant", blocks> ->
+      let txt = oai_collect_text blocks in
+      let tcs = oai_collect_tcs encode_args blocks in
+      let base = [ <"role", <"jstr" | "assistant">>; <"content", <"jstr" | txt>> ] in
+      [ <"jobj" | opt_list_field "tool_calls" tcs base> ]
+  | <"msg_blocks" | role, blocks> ->
+      let trs = oai_tool_results blocks in
+      let txt = oai_collect_text blocks in
+      (match txt == "" with
+       | true -> trs
+       | false ->
+           list_append trs [ <"jobj" | [ <"role", <"jstr" | role>>; <"content", <"jstr" | txt>> ]> ])
+  | _ -> []
+
+def oai_all_msgs encode_args sys_blks msgs =
+  let rest = list_concat (list_map (oai_msg_list encode_args) msgs) in
+  match sys_blks with
+  | [] -> rest
+  | _  -> <"jobj" | [ <"role", <"jstr" | "system">>; <"content", <"jstr" | join_sys_blocks sys_blks>> ]> :: rest
+
+def oai_headers key_name =
+  match key_name == "" with
+  | true  -> [ <"Content-Type", "application/json"> ]
+  | false ->
+      let auth_val =
+        match bytes_starts_with "bearer:" key_name with
+        | true  -> "Bearer $VAULT:" ++ bytes_slice_from key_name 7
+        | false ->
+            (match bytes_ends_with "_API_KEY" key_name with
+             | true  -> "Bearer $VAULT:" ++ key_name
+             | false -> "$VAULT:" ++ key_name)
+      in
+      [ <"Content-Type", "application/json">; <"Authorization", auth_val> ]
+
+def oai_reasoning_effort model =
+  match bytes_contains model "Inkling" || bytes_contains model "inkling" with
+  | true  -> "low"
+  | false -> ""
+
+-- OpenAI-compatible Inkling defaults to verbose reasoning on the local gateway;
+-- force low effort for agent turns unless a caller builds its own body.
+def oai_reasoning_field effort rest =
+  match effort == "" with
+  | true  -> rest
+  | false -> <"reasoning_effort", <"jstr" | effort>> :: rest
+
+def oai_body_json_stream stream_b model max_tokens req =
+  match req with
+  | <"llm_turn_req" | sys_blks, tools, msgs> ->
+      let base = [
+        <"model", <"jstr" | model>>;
+        <"messages", <"jarr" | oai_all_msgs true sys_blks msgs>>
+      ] in
+      let with_s =
+        match stream_b with
+        | false -> base
+        | true ->
+            <"stream", <"jbool" | true>>
+            :: <"stream_options", <"jobj" | [ <"include_usage", <"jbool" | true>> ]>>
+            :: base
+      in
+      let with_mt =
+        match max_tokens > 0 with
+        | true  -> <"max_tokens", <"jint" | max_tokens>> :: with_s
+        | false -> with_s
+      in
+      let with_re = oai_reasoning_field (oai_reasoning_effort model) with_mt in
+      json_encode (<"jobj" | opt_list_field "tools" (list_map oai_tool_json tools) with_re>)
+  | _ -> ""
+
+def oai_body_json model max_tokens req =
+  oai_body_json_stream false model max_tokens req
+
+def build_oai_turn_mode stream_b cfg req =
+  match cfg with
+  | <"llm_cfg" | _, base_url, model, key_name, max_tokens> ->
+      let url = openai_chat_url (trim_trailing_slash base_url) in
+      <"ok" | url, oai_headers key_name, oai_body_json_stream stream_b model max_tokens req>
+  | _ -> <"err" | <"llm_err" | #config, 0, "expected llm_cfg">>
+
+def build_oai_turn cfg req =
+  build_oai_turn_mode false cfg req
+
+def oll_body_json model req =
+  match req with
+  | <"llm_turn_req" | sys_blks, tools, msgs> ->
+      let base = [
+        <"model", <"jstr" | model>>;
+        <"stream", <"jbool" | false>>;
+        <"messages", <"jarr" | oai_all_msgs false sys_blks msgs>>
+      ] in
+      json_encode (<"jobj" | opt_list_field "tools" (list_map oai_tool_json tools) base>)
+  | _ -> ""
+
+def build_oll_turn cfg req =
+  match cfg with
+  | <"llm_cfg" | _, base_url, model, _, _> ->
+      let url = trim_trailing_slash base_url ++ "/api/chat" in
+      <"ok" | url, [ <"Content-Type", "application/json"> ], oll_body_json model req>
+  | _ -> <"err" | <"llm_err" | #config, 0, "expected llm_cfg">>
+
+-- --- 5. Gemini Turn Request Construction ---
+
+def gem_tool_decl t =
+  match t with
+  | <"tool_def" | name, desc, schema> ->
+      <"jobj" | [
+        <"name", <"jstr" | name>>;
+        <"description", <"jstr" | desc>>;
+        <"parameters", schema>
+      ]>
+  | _ -> <"jobj" | []>
+
+def gem_part_json b =
+  match b with
+  | <"text" | s> -> <"jobj" | [ <"text", <"jstr" | s>> ]>
+  | <"tool_use" | _, name, inp> ->
+      <"jobj" | [ <"functionCall", <"jobj" | [ <"name", <"jstr" | name>>; <"args", inp> ]>> ]>
+  | <"tool_result" | id, content, _> ->
+      <"jobj" | [ <"functionResponse", <"jobj" | [
+        <"name", <"jstr" | id>>;
+        <"response", <"jobj" | [ <"content", <"jstr" | content>> ]>>
+      ]>> ]>
+  | _ -> <"jobj" | []>
+
+def gem_msg_json m =
+  match m with
+  | <"msg" | role, content> ->
+      let g_role = match role == "assistant" with | true -> "model" | false -> "user" in
+      <"jobj" | [
+        <"role", <"jstr" | g_role>>;
+        <"parts", <"jarr" | [ <"jobj" | [ <"text", <"jstr" | content>> ]> ]>>
+      ]>
+  | <"msg_blocks" | role, blocks> ->
+      let g_role = match role == "assistant" with | true -> "model" | false -> "user" in
+      <"jobj" | [
+        <"role", <"jstr" | g_role>>;
+        <"parts", <"jarr" | list_map gem_part_json blocks>>
+      ]>
+  | _ -> <"jobj" | []>
+
+def gem_sys_opt sys_blks =
+  match sys_blks with
+  | [] -> <"none" |>
+  | _  ->
+      let parts = list_map (fn b -> <"jobj" | [ <"text", <"jstr" | sys_blk_text b>> ]>) sys_blks in
+      <"some" | <"jobj" | [ <"parts", <"jarr" | parts>> ]>>
+
+def gem_tools_opt tools =
+  match tools with
+  | [] -> <"none" |>
+  | _  ->
+      <"some" | <"jarr" | [ <"jobj" | [ <"functionDeclarations", <"jarr" | list_map gem_tool_decl tools>> ]> ]>>
+
+def gem_headers key_name =
+  [ <"Content-Type", "application/json">;
+    <"x-goog-api-key", "$VAULT:" ++ key_name> ]
+
+def gem_body_json max_tokens req =
+  match req with
+  | <"llm_turn_req" | sys_blks, tools, msgs> ->
+      let base = [
+        <"contents", <"jarr" | list_map gem_msg_json msgs>>;
+        <"generationConfig", <"jobj" | [ <"maxOutputTokens", <"jint" | max_tokens>> ]>>
+      ] in
+      let f1 = maybe_field "tools" (gem_tools_opt tools) base in
+      json_encode (<"jobj" | maybe_field "system_instruction" (gem_sys_opt sys_blks) f1>)
+  | _ -> ""
+
+def build_gem_turn cfg req =
+  match cfg with
+  | <"llm_cfg" | _, base_url, model, key_name, max_tokens> ->
+      (match key_name == "" with
+       | true -> <"err" | <"llm_err" | #config, 0, "missing vault key_name for gemini">>
+       | false ->
+           let url = trim_trailing_slash base_url ++ "/v1beta/models/" ++ model ++ ":generateContent" in
+           <"ok" | url, gem_headers key_name, gem_body_json max_tokens req>)
+  | _ -> <"err" | <"llm_err" | #config, 0, "expected llm_cfg">>
+
+export def build_turn_request cfg req =
+  match cfg with
+  | <"llm_cfg" | wire, _, _, _, _> ->
+      (match req with
+       | <"llm_turn_req" | _, _, _> ->
+           (match wire with
+            | "anthropic" -> build_ant_turn cfg req
+            | "openai"    -> build_oai_turn cfg req
+            | "ollama"    -> build_oll_turn cfg req
+            | "gemini"    -> build_gem_turn cfg req
+            | _           -> <"err" | <"llm_err" | #config, 0, "unknown wire: " ++ wire>>)
+       | _ -> <"err" | <"llm_err" | #config, 0, "expected llm_turn_req">>)
+  | _ -> <"err" | <"llm_err" | #config, 0, "expected llm_cfg">>
+
+export def build_turn_stream_request cfg req =
+  match cfg with
+  | <"llm_cfg" | wire, _, _, _, _> ->
+      (match req with
+       | <"llm_turn_req" | _, _, _> ->
+           (match wire with
+            | "anthropic" -> build_ant_turn_mode true cfg req
+            | "openai"    -> build_oai_turn_mode true cfg req
+            | "ollama"    -> build_oll_turn cfg req
+            | "gemini"    -> build_gem_turn cfg req
+            | _           -> <"err" | <"llm_err" | #config, 0, "unknown wire: " ++ wire>>)
+       | _ -> <"err" | <"llm_err" | #config, 0, "expected llm_turn_req">>)
+  | _ -> <"err" | <"llm_err" | #config, 0, "expected llm_cfg">>
+
+-- Legacy simple request builder (delegates to build_turn_request)
+export def build_request cfg req =
+  match req with
+  | <"llm_req" | sys, msgs> ->
+      let sys_blks = match sys == "" with | true -> [] | false -> [ <"sys_blk" | sys, true> ] in
+      (match build_turn_request cfg (<"llm_turn_req" | sys_blks, [], msgs>) with
+       | <"ok" | url, hdrs, body> -> <"ok" | url, hdrs, body>
+       | <"err" | <"llm_err" | _, _, msg>> -> <"err" | msg>
+       | err -> err)
+  | _ -> <"err" | "expected llm_req">
+
+-- --- 6. Structured Multi-Provider Response Parsing ---
+
+def opt_str_or default opt =
+  match json_as_str opt with
+  | <"some" | s> -> s
+  | _            -> default
+
+def opt_int_or default opt =
+  match json_as_int opt with
+  | <"some" | n> -> n
+  | _            -> default
+
+def extract_error_msg body =
+  match json_parse body with
+  | <"ok" | obj> ->
+      (match json_get "error" obj with
+       | <"some" | <"jobj" | _>> ->
+           (match json_get "error" obj with
+            | <"some" | eobj> -> opt_str_or body (json_get "message" eobj)
+            | _               -> body)
+       | <"some" | <"jstr" | s>> -> s
+       | _ -> opt_str_or body (json_get "message" obj))
+  | _ -> body
+
+def parse_json_or_empty s =
+  match json_parse s with
+  | <"ok" | v> -> v
+  | _          -> <"jobj" | []>
+
+def ant_stop_reason s =
+  match s with
+  | "end_turn"   -> #end_turn
+  | "tool_use"   -> #tool_use
+  | "max_tokens" -> #max_tokens
+  | _            -> #other
+
+def parse_ant_blocks blocks =
+  let rec go xs =
+    match xs with
+    | [] -> []
+    | blk :: rest ->
+        (match opt_str_or "" (json_get "type" blk) with
+         | "text" ->
+             let t = bytes_trim (opt_str_or "" (json_get "text" blk)) in
+             (match t == "" with | true -> go rest | false -> <"text" | t> :: go rest)
+         | "tool_use" ->
+             let id = opt_str_or "" (json_get "id" blk) in
+             let name = opt_str_or "" (json_get "name" blk) in
+             let inp = match json_get "input" blk with | <"some" | v> -> v | _ -> <"jobj" | []> in
+             <"tool_use" | id, name, inp> :: go rest
+         | _ -> go rest)
+  in
+  go blocks
+
+def parse_ant_usage obj =
+  match json_get "usage" obj with
+  | <"some" | u> ->
+      <"usage" |
+        opt_int_or 0 (json_get "input_tokens" u),
+        opt_int_or 0 (json_get "output_tokens" u),
+        opt_int_or 0 (json_get "cache_read_input_tokens" u),
+        opt_int_or 0 (json_get "cache_creation_input_tokens" u)>
+  | _ -> <"usage" | 0, 0, 0, 0>
+
+def parse_ant_turn cfg_model obj =
+  let mdl = opt_str_or cfg_model (json_get "model" obj) in
+  let stop = ant_stop_reason (opt_str_or "" (json_get "stop_reason" obj)) in
+  let blks =
+    match json_as_arr (json_get "content" obj) with
+    | <"some" | raw> -> parse_ant_blocks raw
+    | _              -> []
+  in
+  match blks with
+  | [] -> <"err" | <"llm_err" | #parse, 200, "anthropic returned empty content">>
+  | _  -> <"ok" | <"llm_resp" | mdl, stop, blks, parse_ant_usage obj>>
+
+def oai_stop_reason s blks =
+  match list_any is_tool_use_blk blks with
+  | true -> #tool_use
+  | false ->
+      (match s with
+       | "stop"       -> #end_turn
+       | "tool_calls" -> #tool_use
+       | "length"     -> #max_tokens
+       | _            -> #other)
+
+def parse_oai_tc tc =
+  let id = opt_str_or "" (json_get "id" tc) in
+  match json_get "function" tc with
+  | <"some" | f> ->
+      let name = opt_str_or "" (json_get "name" f) in
+      let inp =
+        match json_get "arguments" f with
+        | <"some" | <"jstr" | s>> -> parse_json_or_empty s
+        | <"some" | v>            -> v
+        | _                       -> <"jobj" | []>
+      in
+      let eff_id = match id == "" with | true -> name | false -> id in
+      <"tool_use" | eff_id, name, inp>
+  | _ -> <"tool_use" | id, "", <"jobj" | []>>
+
+def parse_oai_msg_blocks m =
+  let txt = bytes_trim (opt_str_or "" (json_get "content" m)) in
+  let tcs =
+    match json_as_arr (json_get "tool_calls" m) with
+    | <"some" | arr> -> list_map parse_oai_tc arr
+    | _              -> []
+  in
+  match txt == "" with
+  | true  -> tcs
+  | false -> <"text" | txt> :: tcs
+
+def parse_oai_usage obj =
+  match json_get "usage" obj with
+  | <"some" | u> ->
+      let cached =
+        match json_get "prompt_tokens_details" u with
+        | <"some" | d> -> opt_int_or 0 (json_get "cached_tokens" d)
+        | _            -> 0
+      in
+      <"usage" |
+        opt_int_or 0 (json_get "prompt_tokens" u),
+        opt_int_or 0 (json_get "completion_tokens" u),
+        cached, 0>
+  | _ -> <"usage" | 0, 0, 0, 0>
+
+def parse_oai_turn cfg_model obj =
+  let mdl = opt_str_or cfg_model (json_get "model" obj) in
+  match json_as_arr (json_get "choices" obj) with
+  | <"some" | c0 :: _> ->
+      let fr = opt_str_or "" (json_get "finish_reason" c0) in
+      let blks =
+        match json_get "message" c0 with
+        | <"some" | m> -> parse_oai_msg_blocks m
+        | _            -> []
+      in
+      (match blks with
+       | [] -> <"err" | <"llm_err" | #parse, 200, "openai returned empty message (finish_reason=" ++ fr ++ ")">>
+       | _  -> <"ok" | <"llm_resp" | mdl, oai_stop_reason fr blks, blks, parse_oai_usage obj>>)
+  | _ -> <"err" | <"llm_err" | #parse, 200, "openai returned empty choices">>
+
+def parse_oll_turn cfg_model obj =
+  let mdl = opt_str_or cfg_model (json_get "model" obj) in
+  let blks =
+    match json_get "message" obj with
+    | <"some" | m> -> parse_oai_msg_blocks m
+    | _            -> []
+  in
+  let dr = opt_str_or "stop" (json_get "done_reason" obj) in
+  let usage = <"usage" | opt_int_or 0 (json_get "prompt_eval_count" obj), opt_int_or 0 (json_get "eval_count" obj), 0, 0> in
+  match blks with
+  | [] -> <"err" | <"llm_err" | #parse, 200, "ollama returned empty message">>
+  | _  -> <"ok" | <"llm_resp" | mdl, oai_stop_reason dr blks, blks, usage>>
+
+def parse_gem_parts parts =
+  let rec go xs =
+    match xs with
+    | [] -> []
+    | p :: rest ->
+        (match json_get "functionCall" p with
+         | <"some" | fc> ->
+             let name = opt_str_or "" (json_get "name" fc) in
+             let args = match json_get "args" fc with | <"some" | v> -> v | _ -> <"jobj" | []> in
+             <"tool_use" | name, name, args> :: go rest
+         | _ ->
+             let t = bytes_trim (opt_str_or "" (json_get "text" p)) in
+             (match t == "" with | true -> go rest | false -> <"text" | t> :: go rest))
+  in
+  go parts
+
+def gem_stop_reason s blks =
+  match list_any is_tool_use_blk blks with
+  | true -> #tool_use
+  | false ->
+      (match s with
+       | "STOP"       -> #end_turn
+       | "MAX_TOKENS" -> #max_tokens
+       | _            -> #other)
+
+def parse_gem_usage obj =
+  match json_get "usageMetadata" obj with
+  | <"some" | u> ->
+      <"usage" |
+        opt_int_or 0 (json_get "promptTokenCount" u),
+        opt_int_or 0 (json_get "candidatesTokenCount" u),
+        opt_int_or 0 (json_get "cachedContentTokenCount" u),
+        0>
+  | _ -> <"usage" | 0, 0, 0, 0>
+
+def parse_gem_turn cfg_model obj =
+  match json_as_arr (json_get "candidates" obj) with
+  | <"some" | c0 :: _> ->
+      let fr = opt_str_or "" (json_get "finishReason" c0) in
+      let blks =
+        match json_get "content" c0 with
+        | <"some" | cnt> ->
+            (match json_as_arr (json_get "parts" cnt) with
+             | <"some" | parts> -> parse_gem_parts parts
+             | _                -> [])
+        | _ -> []
+      in
+      (match blks with
+       | [] -> <"err" | <"llm_err" | #parse, 200, "gemini returned empty candidates">>
+       | _  -> <"ok" | <"llm_resp" | cfg_model, gem_stop_reason fr blks, blks, parse_gem_usage obj>>)
+  | _ -> <"err" | <"llm_err" | #parse, 200, "gemini returned empty candidates">>
+
+export def parse_turn_response wire cfg_model http_code body =
+  match http_code < 200 || http_code >= 300 with
+  | true -> <"err" | classify_http_error http_code (extract_error_msg body)>
+  | false ->
+      (match json_parse body with
+       | <"ok" | obj> ->
+           (match wire with
+            | "anthropic" -> parse_ant_turn cfg_model obj
+            | "openai"    -> parse_oai_turn cfg_model obj
+            | "ollama"    -> parse_oll_turn cfg_model obj
+            | "gemini"    -> parse_gem_turn cfg_model obj
+            | _           -> <"err" | <"llm_err" | #config, http_code, "unknown wire: " ++ wire>>)
+       | <"err" | msg> -> <"err" | <"llm_err" | #parse, http_code, "json parse error: " ++ msg>>
+       | _             -> <"err" | <"llm_err" | #parse, http_code, "unexpected parse result">>)
+
+-- --- 6b. SSE Streaming Turn Response Parser (caps []) ---
+
+def sse_data_payload line =
+  let s = bytes_trim line in
+  match bytes_starts_with "data:" s with
+  | false -> <"none" |>
+  | true ->
+      let p = bytes_trim (bytes_slice_from s 5) in
+      (match p == "" || p == "[DONE]" with
+       | true  -> <"none" |>
+       | false -> <"some" | p>)
+
+def sse_json_events body =
+  let lines = bytes_split "\n" body in
+  let step acc line =
+    match sse_data_payload line with
+    | <"none" |> -> acc
+    | <"some" | p> ->
+        (match json_parse p with
+         | <"ok" | obj> -> obj :: acc
+         | _            -> acc)
+  in
+  list_rev (list_fold step [] lines)
+
+def unwrap_jobj opt =
+  match opt with
+  | <"some" | v> -> v
+  | _            -> <"jobj" | []>
+
+def sse_push_chunk chunks s =
+  match s == "" with
+  | true  -> chunks
+  | false -> s :: chunks
+
+def oai_merge_tc tcs_kv tc_delta =
+  let idx_k = prim("int.to_bytes", opt_int_or 0 (json_get "index" tc_delta)) in
+  let prev =
+    match kv_get idx_k tcs_kv with
+    | <"some" | <"tc_acc" | pi, pn, pa>> -> <pi, pn, pa>
+    | _                                  -> <"", "", []>
+  in
+  let <pi, pn, pa> = prev in
+  let tid = opt_str_or "" (json_get "id" tc_delta) in
+  let fn_obj = unwrap_jobj (json_get "function" tc_delta) in
+  let tn = opt_str_or "" (json_get "name" fn_obj) in
+  let ta = opt_str_or "" (json_get "arguments" fn_obj) in
+  let nid = match tid == "" with | true -> pi | false -> tid in
+  let nnm = match tn == "" with | true -> pn | false -> tn in
+  kv_set idx_k (<"tc_acc" | nid, nnm, sse_push_chunk pa ta>) tcs_kv
+
+def oai_sse_step st obj =
+  match st with
+  | <"oai_sse" | mdl, fr, txt_chunks, tcs_kv, usage> ->
+      let m2 = opt_str_or "" (json_get "model" obj) in
+      let mdl2 = match m2 == "" with | true -> mdl | false -> m2 in
+      let usage2 =
+        match json_get "usage" obj with
+        | <"some" | <"jobj" | _>> -> parse_oai_usage obj
+        | _                       -> usage
+      in
+      (match json_as_arr (json_get "choices" obj) with
+       | <"some" | c0 :: _> ->
+           let fr_c = opt_str_or "" (json_get "finish_reason" c0) in
+           let fr2 = match fr_c == "" with | true -> fr | false -> fr_c in
+           let d = unwrap_jobj (json_get "delta" c0) in
+           let dc = opt_str_or "" (json_get "content" d) in
+           let tcs2 =
+             match json_as_arr (json_get "tool_calls" d) with
+             | <"some" | arr> -> list_fold oai_merge_tc tcs_kv arr
+             | _              -> tcs_kv
+           in
+           <"oai_sse" | mdl2, fr2, sse_push_chunk txt_chunks dc, tcs2, usage2>
+       | _ -> <"oai_sse" | mdl2, fr, txt_chunks, tcs_kv, usage2>)
+  | _ -> st
+
+def oai_sse_tc_blk kv =
+  match kv with
+  | <_, <"tc_acc" | id, name, args_parts>> ->
+      let eff_id = match id == "" with | true -> name | false -> id in
+      <"tool_use" | eff_id, name, parse_json_or_empty (bytes_join "" (list_rev args_parts))>
+  | _ -> <"tool_use" | "", "", <"jobj" | []>>
+
+def parse_oai_sse cfg_model body =
+  let evs = sse_json_events body in
+  let st0 = <"oai_sse" | cfg_model, "", [], [], <"usage" | 0, 0, 0, 0>> in
+  match list_fold oai_sse_step st0 evs with
+  | <"oai_sse" | mdl, fr, txt_chunks, tcs_kv, usage> ->
+      let eff_txt = bytes_trim (bytes_join "" (list_rev txt_chunks)) in
+      let tcs = list_map oai_sse_tc_blk tcs_kv in
+      let blks = match eff_txt == "" with | true -> tcs | false -> <"text" | eff_txt> :: tcs in
+      (match blks with
+       | [] -> <"err" | <"llm_err" | #parse, 200, "openai sse returned empty message (finish_reason=" ++ fr ++ ")">>
+       | _  -> <"ok" | <"llm_resp" | mdl, oai_stop_reason fr blks, blks, usage>>)
+  | _ -> <"err" | <"llm_err" | #parse, 200, "openai sse parse error">>
+
+def ant_sse_block_start blks_kv idx_k cb =
+  match opt_str_or "" (json_get "type" cb) with
+  | "text" -> kv_set idx_k (<"ant_txt" | sse_push_chunk [] (opt_str_or "" (json_get "text" cb))>) blks_kv
+  | "tool_use" ->
+      let id = opt_str_or "" (json_get "id" cb) in
+      let name = opt_str_or "" (json_get "name" cb) in
+      kv_set idx_k (<"ant_tu" | id, name, []>) blks_kv
+  | _ -> blks_kv
+
+def ant_sse_block_delta blks_kv idx_k d =
+  let prev = kv_get idx_k blks_kv in
+  match opt_str_or "" (json_get "type" d) with
+  | "text_delta" ->
+      let chunk = opt_str_or "" (json_get "text" d) in
+      (match prev with
+       | <"some" | <"ant_txt" | chunks>> -> kv_set idx_k (<"ant_txt" | sse_push_chunk chunks chunk>) blks_kv
+       | _ -> blks_kv)
+  | "input_json_delta" ->
+      let pjson = opt_str_or "" (json_get "partial_json" d) in
+      (match prev with
+       | <"some" | <"ant_tu" | id, nm, chunks>> -> kv_set idx_k (<"ant_tu" | id, nm, sse_push_chunk chunks pjson>) blks_kv
+       | _ -> blks_kv)
+  | _ -> blks_kv
+
+def ant_sse_merge_usage cur u =
+  match <cur, u> with
+  | << "usage" | in_t, out_t, cr, cw>, <"jobj" | _>> ->
+      let i2 = opt_int_or in_t (json_get "input_tokens" u) in
+      let o2 = opt_int_or out_t (json_get "output_tokens" u) in
+      let cr2 = opt_int_or cr (json_get "cache_read_input_tokens" u) in
+      let cw2 = opt_int_or cw (json_get "cache_creation_input_tokens" u) in
+      <"usage" | i2, o2, cr2, cw2>
+  | _ -> cur
+
+def ant_sse_step st obj =
+  match st with
+  | <"ant_sse" | mdl, stop, blks_kv, usage> ->
+      (match opt_str_or "" (json_get "type" obj) with
+       | "message_start" ->
+           let msg = unwrap_jobj (json_get "message" obj) in
+           let m2 = opt_str_or "" (json_get "model" msg) in
+           let mdl2 = match m2 == "" with | true -> mdl | false -> m2 in
+           let u2 = match json_get "usage" msg with | <"some" | u> -> ant_sse_merge_usage usage u | _ -> usage in
+           <"ant_sse" | mdl2, stop, blks_kv, u2>
+       | "content_block_start" ->
+           let idx_k = prim("int.to_bytes", opt_int_or 0 (json_get "index" obj)) in
+           let cb = unwrap_jobj (json_get "content_block" obj) in
+           <"ant_sse" | mdl, stop, ant_sse_block_start blks_kv idx_k cb, usage>
+       | "content_block_delta" ->
+           let idx_k = prim("int.to_bytes", opt_int_or 0 (json_get "index" obj)) in
+           let d = unwrap_jobj (json_get "delta" obj) in
+           <"ant_sse" | mdl, stop, ant_sse_block_delta blks_kv idx_k d, usage>
+       | "message_delta" ->
+           let d = unwrap_jobj (json_get "delta" obj) in
+           let sr = opt_str_or "" (json_get "stop_reason" d) in
+           let stop2 = match sr == "" with | true -> stop | false -> sr in
+           let u2 = match json_get "usage" obj with | <"some" | u> -> ant_sse_merge_usage usage u | _ -> usage in
+           <"ant_sse" | mdl, stop2, blks_kv, u2>
+       | _ -> st)
+  | _ -> st
+
+def ant_sse_finalize_blks blks_kv =
+  let step acc kv =
+    match kv with
+    | <_, <"ant_txt" | chunks>> ->
+        let t = bytes_trim (bytes_join "" (list_rev chunks)) in
+        (match t == "" with | true -> acc | false -> <"text" | t> :: acc)
+    | <_, <"ant_tu" | id, nm, chunks>> ->
+        <"tool_use" | id, nm, parse_json_or_empty (bytes_join "" (list_rev chunks))> :: acc
+    | _ -> acc
+  in
+  list_rev (list_fold step [] blks_kv)
+
+def parse_ant_sse cfg_model body =
+  let evs = sse_json_events body in
+  let st0 = <"ant_sse" | cfg_model, "", [], <"usage" | 0, 0, 0, 0>> in
+  match list_fold ant_sse_step st0 evs with
+  | <"ant_sse" | mdl, stop, blks_kv, usage> ->
+      let blks = ant_sse_finalize_blks blks_kv in
+      (match blks with
+       | [] -> <"err" | <"llm_err" | #parse, 200, "anthropic sse returned empty content">>
+       | _  -> <"ok" | <"llm_resp" | mdl, ant_stop_reason stop, blks, usage>>)
+  | _ -> <"err" | <"llm_err" | #parse, 200, "anthropic sse parse error">>
+
+export def parse_sse_turn_response wire cfg_model http_code body =
+  match http_code < 200 || http_code >= 300 with
+  | true -> <"err" | classify_http_error http_code (extract_error_msg body)>
+  | false ->
+      (match bytes_contains body "data:" with
+       | false -> parse_turn_response wire cfg_model http_code body
+       | true ->
+           (match wire with
+            | "openai"    -> parse_oai_sse cfg_model body
+            | "anthropic" -> parse_ant_sse cfg_model body
+            | _           -> parse_turn_response wire cfg_model http_code body))
+
+export def parse_sse_chunks_response wire cfg_model http_code chunks =
+  parse_sse_turn_response wire cfg_model http_code (bytes_join "" chunks)
+
+-- Legacy simple response parser (delegates to parse_turn_response)
+export def parse_response wire cfg_model http_code body =
+  match parse_turn_response wire cfg_model http_code body with
+  | <"ok" | <"llm_resp" | mdl, _, blks, <"usage" | in_t, out_t, _, _>>> ->
+      let txt = bytes_trim (oai_collect_text blks) in
+      (match txt == "" with
+       | true  -> <"err" | "empty text response">
+       | false -> <"ok" | txt, mdl, in_t, out_t>)
+  | <"err" | <"llm_err" | _, code, msg>> when code < 200 || code >= 300 ->
+      <"err" | "HTTP " ++ prim("int.to_bytes", code) ++ ": " ++ msg>
+  | <"err" | <"llm_err" | _, _, msg>> -> <"err" | msg>
+  | _ -> <"err" | "unexpected parse result">
+
+-- --- 7. Effectful Vaulted HTTP Calls (caps [http]) ---
+
+export def call_llm_turn cfg req =
+  match cfg with
+  | <"llm_cfg" | wire, _, model, _, _> ->
+      (match build_turn_request cfg req with
+       | <"ok" | url, hdrs, body> ->
+           (match prim("http.fetch", "POST", url, hdrs, body) with
+            | <code, resp_body> -> parse_turn_response wire model code resp_body
+            | _                 -> <"err" | <"llm_err" | #parse, 0, "unexpected http.fetch result">>)
+       | err -> err)
+  | _ -> <"err" | <"llm_err" | #config, 0, "expected llm_cfg">>
+
+export def call_llm cfg req =
+  match cfg with
+  | <"llm_cfg" | wire, _, model, _, _> ->
+      (match build_request cfg req with
+       | <"ok" | url, hdrs, body> ->
+           (match prim("http.fetch", "POST", url, hdrs, body) with
+            | <code, resp_body> -> parse_response wire model code resp_body
+            | _                 -> <"err" | "unexpected http.fetch result">)
+       | err -> err)
+  | _ -> <"err" | "expected llm_cfg">

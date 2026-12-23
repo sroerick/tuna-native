@@ -1,0 +1,1623 @@
+-- Parse and link Tuna packages against explicitly provided dependency trees.
+-- The host still serializes and verifies bundles through its ordinary gates.
+import "core/compiler" [lex, parse_expression, definition_tokens, compile_with_env, compile_accept]
+
+def parsed item rest = <"parsed" | item, rest>
+def bad message = <false, message>
+
+def comma_list parse tokens =
+  let rec go state =
+    match state with
+    | <input, acc> ->
+        (match parse input with
+         | <"parsed" | item, <",", rest>> -> go (<rest, <item, acc>>)
+         | <"parsed" | item, <"]", rest>> ->
+             let rec reverse items =
+               match items with
+               | <<>, out> -> out
+               | <<head, tail>, out> -> reverse (<tail, <head, out>>)
+             in
+             parsed (reverse (<<item, acc>, <>>)) rest
+         | <"parsed" | _, _> -> bad "expected ',' or ']'"
+         | err -> err)
+  in
+  go (<tokens, <>>)
+
+def symbol tokens =
+  match tokens with
+  | <<"id" | name>, <<"id" | "as">, <<"id" | alias>, rest>>> ->
+      parsed (<name, alias>) rest
+  | <<"id" | name>, <<"id" | "as">, _>> -> bad "expected alias"
+  | <<"id" | name>, rest> -> parsed (<name, name>) rest
+  | _ -> bad "expected import symbol"
+
+def parse_import tokens =
+  match tokens with
+  | <<"bytes" | name>, <"[", rest>> ->
+      (match comma_list symbol rest with
+       | <"parsed" | syms, tail> -> parsed <"import" | name, syms> tail
+       | err -> err)
+  | <<"bytes" | name>, rest> -> parsed <"import" | name, <>> rest
+  | _ -> bad "expected package name"
+
+def cap_name tokens =
+  match tokens with
+  | <<"id" | name>, rest> -> parsed name rest
+  | _ -> bad "expected capability name"
+
+def capabilities tokens =
+  match tokens with
+  | <"[", <"]", rest>> -> parsed <> rest
+  | <"[", rest> -> comma_list cap_name rest
+  | _ -> bad "expected '[' in capability list"
+
+def accept_caps tokens =
+  match tokens with
+  | <"[", _> -> capabilities tokens
+  | _ -> parsed <> tokens
+
+def accept_clause caps input =
+  match input with
+  | <<"bytes" | label>, <"=", rest>> ->
+      (match parse_expression #expr 0 rest with
+       | <"parsed" | expr, tail> -> parsed <"accept" | label, caps, expr> tail
+       | err -> err)
+  | _ -> bad "expected acceptance label and '='"
+
+def rec parse_accepts tokens =
+  match tokens with
+  | <"accept", rest> ->
+      (match accept_caps rest with
+       | <"parsed" | caps, tail> ->
+           (match accept_clause caps tail with
+            | <"parsed" | clause, next> ->
+                (match parse_accepts next with
+                 | <"parsed" | clauses, after> -> parsed (<clause, clauses>) after
+                 | err -> err)
+            | err -> err)
+       | err -> err)
+  | _ -> parsed <> tokens
+
+def parse_status tokens =
+  match tokens with
+  | <<"id" | "status">, <<"id" | status>, rest>> -> parsed status rest
+  | <<"id" | "status">, _> -> bad "expected spec status"
+  | _ -> parsed "implemented" tokens
+
+def spec_caps tokens =
+  match tokens with
+  | <<"id" | "caps">, rest> ->
+      (match capabilities rest with
+       | <"parsed" | caps, tail> -> parsed (<caps>) tail
+       | err -> err)
+  | _ -> parsed <> tokens
+
+def spec_body target doc header =
+  match header with
+  | <"parsed" | status, rest> ->
+      (match spec_caps rest with
+       | <"parsed" | caps, tail> ->
+           (match parse_accepts tail with
+            | <"parsed" | accepts, after> ->
+                parsed <"spec" | target, doc, status, caps, accepts> after
+            | err -> err)
+       | err -> err)
+  | err -> err
+
+def parse_spec tokens =
+  match tokens with
+  | <<"id" | target>, <<"bytes" | doc>, rest>> ->
+      spec_body target doc (parse_status rest)
+  | _ -> bad "expected spec target and documentation"
+
+def parse_def exported tokens =
+  match definition_tokens tokens with
+  | <"parsed" | <name, expr>, rest> -> parsed <"def" | name, exported, expr> rest
+  | err -> err
+
+def parse_item tokens =
+  match tokens with
+  | <"import", rest> -> parse_import rest
+  | <"spec", rest> -> parse_spec rest
+  | <"export", _> -> parse_def true tokens
+  | _ -> parse_def false tokens
+
+def rec parse_items tokens =
+  match tokens with
+  | <> -> <true, <>>
+  | _ ->
+      (match parse_item tokens with
+       | <"parsed" | item, rest> ->
+           (match parse_items rest with
+            | <true, items> -> <true, <item, items>>
+            | err -> err)
+       | err -> err)
+
+def rec find name bindings =
+  match bindings with
+  | <<key, value>, _> when name == key -> <true, value>
+  | <_, rest> -> find name rest
+  | <> -> false
+
+def rec select_bindings defs symbols =
+  match symbols with
+  | <> -> <true, <>>
+  | <<name, alias>, rest> ->
+      (match find name defs with
+       | <true, value> ->
+           (match select_bindings defs rest with
+            | <true, selected> -> <true, <<alias, value>, selected>>
+            | err -> err)
+       | _ -> bad <"missing_import_symbol" | name>)
+
+def rec push_bindings env new =
+  match new with
+  | <> -> <true, env>
+  | <<name, value>, rest> ->
+      (match find name env with
+       | <true, _> -> bad <"duplicate_import_binding" | name>
+       | _ -> push_bindings (<<name, value>, env>) rest)
+
+def import_bindings deps name symbols =
+  match find name deps with
+  | <true, <hash, defs>> ->
+      (match symbols with
+       | <> -> <"dependency" | hash, defs>
+       | _ ->
+           (match select_bindings defs symbols with
+            | <true, selected> -> <"dependency" | hash, selected>
+            | err -> err))
+  | _ -> bad <"missing_import_package" | name>
+
+def resolve_import deps item state =
+  match <item, state> with
+  | <<"import" | name, symbols>, <"linked" | env, pins>> ->
+      (match import_bindings deps name symbols with
+       | <"dependency" | hash, defs> ->
+           (match push_bindings env defs with
+            | <true, next> ->
+                (match find name pins with
+                 | <true, _> -> <"linked" | next, pins>
+                 | _ -> <"linked" | next, <<name, hash>, pins>>)
+            | err -> err)
+       | err -> err)
+  | _ -> state
+
+def resolve_imports deps items =
+  let rec go state =
+    match state with
+    | <<>, result> -> result
+    | <<item, rest>, <"linked" | env, pins>> ->
+        let linked = resolve_import deps item <"linked" | env, pins> in
+        go (<rest, linked>)
+    | <_, err> -> err
+  in
+  go (<items, <"linked" | <>, <>>>)
+
+def rec definitions items =
+  match items with
+  | <> -> <>
+  | <<"def" | name, _, expr>, rest> -> <<name, expr>, definitions rest>
+  | <_, rest> -> definitions rest
+
+def rec export_names items =
+  match items with
+  | <> -> <>
+  | <<"def" | name, true, _>, rest> -> <name, export_names rest>
+  | <_, rest> -> export_names rest
+
+def rec prepend_defs defs env =
+  match defs with
+  | <> -> env
+  | <binding, rest> -> prepend_defs rest (<binding, env>)
+
+def rec compile_accepts emit_accept accepts =
+  match accepts with
+  | <> -> <true, <>>
+  | <<"accept" | label, caps, expr>, rest> ->
+      (match emit_accept expr with
+       | <true, thunk> ->
+           (match compile_accepts emit_accept rest with
+            | <true, compiled> -> <true, <<"accept" | label, caps, thunk>, compiled>>
+            | err -> err)
+       | <false, message> -> bad <"accept_error" | label, message>)
+
+def rec compile_specs emit_accept items =
+  match items with
+  | <> -> <true, <>>
+  | <<"spec" | target, doc, status, caps, accepts>, rest> ->
+      (match compile_accepts emit_accept accepts with
+       | <true, criteria> ->
+           (match compile_specs emit_accept rest with
+            | <true, specs> ->
+                let compiled = <"spec" | target, doc, status, caps, criteria> in
+                <true, <compiled, specs>>
+            | err -> err)
+       | err -> err)
+  | <_, rest> -> compile_specs emit_accept rest
+
+def compile_items prims deps items =
+  match resolve_imports deps items with
+  | <"linked" | env, pins> ->
+      (match compile_with_env prims env (definitions items) with
+       | <true, defs> ->
+           (match compile_specs (compile_accept prims (prepend_defs defs env)) items with
+            | <true, specs> -> <true, <"module" | defs, export_names items, specs, pins>>
+            | err -> err)
+       | err -> err)
+  | err -> err
+
+-- Each dependency is a pair of the name and the pair of its pinned hash and
+-- compiled exported definitions. The result includes all defs for cap audits.
+export def compile_package prims deps source =
+  match lex source with
+  | <true, tokens> ->
+      (match parse_items tokens with
+       | <true, items> -> compile_items prims deps items
+       | err -> err)
+  | err -> err
+
+-- Compile a program's definitions while preserving seed semantics: imports
+-- are ignored, and every spec accept is still compiled (so bad accepts fail)
+-- even though only the definition map is returned.
+export def compile_program_source prims source =
+  match lex source with
+  | <true, tokens> ->
+      (match parse_items tokens with
+       | <true, items> ->
+           (match compile_with_env prims <> (definitions items) with
+            | <true, defs> ->
+                let emit_accept = compile_accept prims (prepend_defs defs <>) in
+                (match compile_specs emit_accept items with
+                 | <true, _specs> -> <true, defs>
+                 | err -> err)
+            | err -> err)
+       | err -> err)
+  | err -> err
+
+-- ── Native packer ─────────────────────────────────────────────────────────
+-- The Tuna twin of the host packaging gate (Tuna_pkg.finalize_compiled_module
+-- plus the toolchain checks in Tcvm_rim.Toolchain.load).  The rim supplies
+-- decoded package trees and file bytes; everything that makes a .tpack
+-- trustworthy happens here so `tcvm-native pack` can reproduce `tcvm pack`
+-- byte for byte with zero host code.
+
+def pack_ok tree = <"ok" | tree>
+def pack_error message = <"error" | message>
+
+-- Force the canonical bytes representation (string trees may arrive in
+-- either packed or unfolded form).
+def as_bytes value = prim("bytes.concat", "", value)
+
+def bytes_before a b =
+  let rec go i =
+    let x = prim("bytes.at", a, i) in
+    let y = prim("bytes.at", b, i) in
+    match x == y && x >= 0 with
+    | true -> go (i + 1)
+    | false -> x < y
+  in
+  go 0
+
+def rec insert_sorted item items =
+  match items with
+  | <> -> [item]
+  | <head, rest> ->
+      (match bytes_before item head with
+       | true -> item :: items
+       | false -> head :: insert_sorted item rest)
+
+def rec sort_strings items =
+  match items with
+  | <> -> <>
+  | <head, rest> -> insert_sorted head (sort_strings rest)
+
+def rec dedup_sorted items =
+  match items with
+  | <head, <next, rest>> ->
+      (match head == next with
+       | true -> dedup_sorted (next :: rest)
+       | false -> head :: dedup_sorted (next :: rest))
+  | _ -> items
+
+def sort_uniq_strings items = dedup_sorted (sort_strings items)
+
+def rec join_bytes sep items =
+  match items with
+  | <> -> ""
+  | <head, <>> -> head
+  | <head, rest> -> head ++ sep ++ join_bytes sep rest
+
+def rec string_member name items =
+  match items with
+  | <> -> false
+  | <head, rest> -> name == head || string_member name rest
+
+def pure_prim_names = [
+  "tree.eq"; "tree.hash"; "tree.size"; "tree.step";
+  "bytes.len"; "bytes.slice"; "bytes.at"; "bytes.find"; "bytes.concat";
+  "bytes.eq"; "bytes.sha256"; "bytes.to_int";
+  "int.add"; "int.sub"; "int.mul"; "int.div"; "int.mod"; "int.cmp";
+  "int.to_bytes"; "int.band"; "int.bor"; "int.bxor"; "int.bnot";
+  "int.shl"; "int.shr"; "int.ashr"
+]
+
+def host_prim_names = [
+  "store.get"; "store.put"; "store.get_root"; "store.cas_root";
+  "tcp.listen"; "tcp.accept"; "tcp.connect"; "tcp.read"; "tcp.write";
+  "tcp.close"; "http.fetch"; "http.fetch_stream";
+  "host.now_ns"; "host.random_bytes"; "host.rss_bytes"; "host.env_get";
+  "host.vault_keys"; "tuna.compile"; "jit.exec";
+  "actor.self"; "actor.spawn"; "actor.send"; "actor.recv"
+]
+
+def rec append_lists left right =
+  match left with
+  | <> -> right
+  | <head, rest> -> head :: append_lists rest right
+
+def all_prim_names = sort_uniq_strings (append_lists pure_prim_names host_prim_names)
+
+def pack_prims = [
+  <"tree.eq", fn x -> prim("tree.eq", x)>;
+  <"tree.hash", fn x -> prim("tree.hash", x)>;
+  <"tree.size", fn x -> prim("tree.size", x)>;
+  <"tree.step", fn x -> prim("tree.step", x)>;
+  <"bytes.len", fn x -> prim("bytes.len", x)>;
+  <"bytes.slice", fn x -> prim("bytes.slice", x)>;
+  <"bytes.at", fn x -> prim("bytes.at", x)>;
+  <"bytes.find", fn x -> prim("bytes.find", x)>;
+  <"bytes.concat", fn x -> prim("bytes.concat", x)>;
+  <"bytes.eq", fn x -> prim("bytes.eq", x)>;
+  <"bytes.sha256", fn x -> prim("bytes.sha256", x)>;
+  <"bytes.to_int", fn x -> prim("bytes.to_int", x)>;
+  <"int.add", fn x -> prim("int.add", x)>;
+  <"int.sub", fn x -> prim("int.sub", x)>;
+  <"int.mul", fn x -> prim("int.mul", x)>;
+  <"int.div", fn x -> prim("int.div", x)>;
+  <"int.mod", fn x -> prim("int.mod", x)>;
+  <"int.cmp", fn x -> prim("int.cmp", x)>;
+  <"int.to_bytes", fn x -> prim("int.to_bytes", x)>;
+  <"int.band", fn x -> prim("int.band", x)>;
+  <"int.bor", fn x -> prim("int.bor", x)>;
+  <"int.bxor", fn x -> prim("int.bxor", x)>;
+  <"int.bnot", fn x -> prim("int.bnot", x)>;
+  <"int.shl", fn x -> prim("int.shl", x)>;
+  <"int.shr", fn x -> prim("int.shr", x)>;
+  <"int.ashr", fn x -> prim("int.ashr", x)>;
+  <"store.get", fn x -> prim("store.get", x)>;
+  <"store.put", fn x -> prim("store.put", x)>;
+  <"store.get_root", fn x -> prim("store.get_root", x)>;
+  <"store.cas_root", fn x -> prim("store.cas_root", x)>;
+  <"tcp.listen", fn x -> prim("tcp.listen", x)>;
+  <"tcp.accept", fn x -> prim("tcp.accept", x)>;
+  <"tcp.connect", fn x -> prim("tcp.connect", x)>;
+  <"tcp.read", fn x -> prim("tcp.read", x)>;
+  <"tcp.write", fn x -> prim("tcp.write", x)>;
+  <"tcp.close", fn x -> prim("tcp.close", x)>;
+  <"http.fetch", fn x -> prim("http.fetch", x)>;
+  <"http.fetch_stream", fn x -> prim("http.fetch_stream", x)>;
+  <"host.now_ns", fn x -> prim("host.now_ns", x)>;
+  <"host.random_bytes", fn x -> prim("host.random_bytes", x)>;
+  <"host.rss_bytes", fn x -> prim("host.rss_bytes", x)>;
+  <"host.env_get", fn x -> prim("host.env_get", x)>;
+  <"host.vault_keys", fn x -> prim("host.vault_keys", x)>;
+  <"tuna.compile", fn x -> prim("tuna.compile", x)>;
+  <"jit.exec", fn x -> prim("jit.exec", x)>;
+  <"actor.self", fn x -> prim("actor.self", x)>;
+  <"actor.spawn", fn x -> prim("actor.spawn", x)>;
+  <"actor.send", fn x -> prim("actor.send", x)>;
+  <"actor.recv", fn x -> prim("actor.recv", x)>
+]
+
+def cap_of_prim name =
+  match string_member name pure_prim_names with
+  | true -> <>
+  | false ->
+      (match name == "tuna.compile" with
+       | true -> <"compile">
+       | false -> <name>)
+
+def rec collect_caps_of names =
+  match names with
+  | <> -> <>
+  | <name, rest> ->
+      (match cap_of_prim name with
+       | <cap> -> cap :: collect_caps_of rest
+       | _ -> collect_caps_of rest)
+
+def known_caps = sort_uniq_strings (collect_caps_of (append_lists pure_prim_names host_prim_names))
+
+def cap_covers parent child =
+  match parent == "" || child == "" with
+  | true -> false
+  | false ->
+      parent == "*"
+      || parent == child
+      || (prim("bytes.len", child) > prim("bytes.len", parent)
+          && prim("bytes.slice", child, 0, prim("bytes.len", parent)) == parent
+          && prim("bytes.at", child, prim("bytes.len", parent)) == 46)
+
+def rec cap_covered_by cap declared =
+  match declared with
+  | <> -> false
+  | <head, rest> -> cap_covers head cap || cap_covered_by cap rest
+
+def rec cap_covers_any cap knowns =
+  match knowns with
+  | <> -> false
+  | <head, rest> -> cap_covers cap head || cap_covers_any cap rest
+
+-- A hash-keyed set (binary search tree over tree.hash hex keys), used to
+-- walk shared definition DAGs without re-visiting shared subtrees.
+def rec hash_set_member key set =
+  match set with
+  | <> -> false
+  | <"set" | mid, left, right> ->
+      (match key == mid with
+       | true -> true
+       | false ->
+           (match bytes_before key mid with
+            | true -> hash_set_member key left
+            | false -> hash_set_member key right))
+  | _ -> false
+
+def rec hash_set_insert key set =
+  match set with
+  | <> -> <"set" | key, <>, <>>
+  | <"set" | mid, left, right> ->
+      (match key == mid with
+       | true -> set
+       | false ->
+           (match bytes_before key mid with
+            | true -> <"set" | mid, hash_set_insert key left, right>
+            | false -> <"set" | mid, left, hash_set_insert key right>))
+  | _ -> <"set" | key, <>, <>>
+
+def cprim_gate = <<<<<>>>>>
+
+
+def all_byte_values = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\x3e\x3f\x40\x41\x42\x43\x44\x45\x46\x47\x48\x49\x4a\x4b\x4c\x4d\x4e\x4f\x50\x51\x52\x53\x54\x55\x56\x57\x58\x59\x5a\x5b\x5c\x5d\x5e\x5f\x60\x61\x62\x63\x64\x65\x66\x67\x68\x69\x6a\x6b\x6c\x6d\x6e\x6f\x70\x71\x72\x73\x74\x75\x76\x77\x78\x79\x7a\x7b\x7c\x7d\x7e\x7f\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff"
+
+def rec byte_value state =
+  match state with
+  | <"byte" | <>, acc, _place, _shift> -> <acc>
+  | <"byte" | <bit, rest>, acc, place, shift> ->
+      (match shift >= 8 with
+       | true -> <>
+       | false ->
+           (match bit with
+            | <> -> byte_value (<"byte" | rest, acc, place * 2, shift + 1>)
+            | <<>> -> byte_value (<"byte" | rest, acc + place, place * 2, shift + 1>)
+            | _ -> <>))
+  | _ -> <>
+
+def decode_string_step state =
+  match state with
+  | <"dstr" | <>, acc> -> <"dstr_done" | <acc>>
+  | <"dstr" | <head, rest>, acc> ->
+      (match byte_value (<"byte" | head, 0, 1, 0>) with
+       | <value> ->
+           <"dstr" | rest, acc ++ prim("bytes.slice", all_byte_values, value, 1)>
+       | _ -> <"dstr_done" | <>>)
+  | _ -> <"dstr_done" | <>>
+
+def decode_string_tree tree =
+  let rec go state =
+    match state with
+    | <"dstr_done" | result> -> result
+    | _ -> go (decode_string_step state)
+  in
+  go (<"dstr" | tree, "">)
+
+def rec is_int_tree state =
+  match state with
+  | <"int" | <>, _shift> -> true
+  | <"int" | <bit, rest>, shift> ->
+      (match shift >= 64 with
+       | true -> false
+       | false ->
+           (match bit with
+            | <> -> is_int_tree (<"int" | rest, shift + 1>)
+            | <<>> -> is_int_tree (<"int" | rest, shift + 1>)
+            | _ -> false))
+  | _ -> false
+
+-- Visited set for tree walks: a BST keyed by the first 15 hex digits of
+-- each subtree hash as an integer (cheap comparisons), with the full
+-- hash stored in a bucket so membership stays exact.
+def hex_digit_value c =
+  match c >= 97 with
+  | true -> c - 87
+  | false -> c - 48
+
+def hash_prefix_int key =
+  let rec go state =
+    match state with
+    | <i, acc> ->
+        (match i >= 15 with
+         | true -> acc
+         | false -> go (<i + 1, acc * 16 + hex_digit_value (prim("bytes.at", key, i))>))
+  in
+  go (<0, 0>)
+
+def rec fp_member key kint set =
+  match set with
+  | <> -> false
+  | <<k, bucket>, <left, right>> ->
+      (match kint == k with
+       | true -> string_member key bucket
+       | false ->
+           (match kint < k with
+            | true -> fp_member key kint left
+            | false -> fp_member key kint right))
+  | _ -> false
+
+def rec fp_insert key kint set =
+  match set with
+  | <> -> <<kint, [key]>, <<>, <>>>
+  | <<k, bucket>, <left, right>> ->
+      (match kint == k with
+       | true -> <<k, key :: bucket>, <left, right>>
+       | false ->
+           (match kint < k with
+            | true -> <<k, bucket>, <fp_insert key kint left, right>>
+            | false -> <<k, bucket>, <left, fp_insert key kint right>>))
+  | _ -> <<kint, [key]>, <<>, <>>>
+
+def caps_scan_node tree state =
+  match <tree, state> with
+  | <<>, <stack, <seen, caps>>> -> <stack, <seen, caps>>
+  | <<child>, <stack, <seen, caps>>> -> <<child, stack>, <seen, caps>>
+  | <<a, b>, <stack, <seen, caps>>> ->
+      (match a == cprim_gate with
+       | true ->
+           (match b with
+            | <name_value, site> ->
+                (match decode_string_tree name_value with
+                 | <name> ->
+                     (match is_int_tree (<"int" | site, 0>) with
+                      | true ->
+                          (match cap_of_prim name with
+                           | <cap> -> <stack, <seen, cap :: caps>>
+                           | _ -> <stack, <seen, caps>>)
+                      | false -> <<a, <b, stack>>, <seen, caps>>)
+                 | _ -> <<a, <b, stack>>, <seen, caps>>)
+            | _ -> <<a, <b, stack>>, <seen, caps>>)
+       | false -> <<a, <b, stack>>, <seen, caps>>)
+  | _ -> state
+
+def tree_caps_step state =
+  match state with
+  | <<tree, rest>, <seen, caps>> ->
+      (match tree with
+       | <> -> <rest, <seen, caps>>
+       | <<>> -> <rest, <seen, caps>>
+       | _ ->
+           let key = prim("tree.hash", tree) in
+           let kint = hash_prefix_int key in
+           (match fp_member key kint seen with
+            | true -> <rest, <seen, caps>>
+            | false ->
+                caps_scan_node tree (<rest, <fp_insert key kint seen, caps>>)))
+  | _ -> state
+
+def collect_tree_caps tree =
+  let rec go state =
+    match state with
+    | <<>, <_, caps>> -> sort_uniq_strings caps
+    | _ -> go (tree_caps_step state)
+  in
+  go (<[tree], <<>, <>>>)
+
+def scan_probe_store k = prim("store.get", k)
+def scan_probe_pure x = prim("bytes.len", x)
+
+spec collect_tree_caps
+  "Static capability scanner over compiled trees (host: Tuna_pkg.collect_tree_caps)."
+  status implemented
+  caps []
+  accept "finds store.get behind the cprim gate" =
+    collect_tree_caps scan_probe_store == ["store.get"]
+  accept "pure code uses no capabilities" =
+    collect_tree_caps scan_probe_pure == []
+
+def run_pure_accept thunk =
+  match prim("tree.step", 25000000, thunk, <>) with
+  | <true, result> ->
+      (match result with
+       | <<>> -> true
+       | _ -> false)
+  | _ -> false
+
+def rec verify_accepts target accepts =
+  match accepts with
+  | <> -> <>
+  | <<"accept" | label, caps, thunk>, rest> ->
+      (match caps with
+       | <> ->
+           (match run_pure_accept thunk with
+            | true -> verify_accepts target rest
+            | false ->
+                <"spec " ++ target ++ ": pure accept \"" ++ label ++ "\" FAILED">)
+       | _ -> verify_accepts target rest)
+  | _ -> <"malformed compiled accept">
+
+def rec verify_specs specs =
+  match specs with
+  | <> -> <>
+  | <<"spec" | target, _doc, _status, _caps, accepts>, rest> ->
+      (match verify_accepts target accepts with
+       | <> -> verify_specs rest
+       | err -> err)
+  | _ -> <"malformed compiled spec">
+
+def rec cap_violations used allowed =
+  match used with
+  | <> -> <>
+  | <cap, rest> ->
+      (match cap_covered_by cap allowed with
+       | true -> cap_violations rest allowed
+       | false -> cap :: cap_violations rest allowed)
+
+def audit_spec defs item =
+  match item with
+  | <"spec" | target, _doc, _status, <allowed>, _accepts> ->
+      (match find target defs with
+       | <true, tree> ->
+           (match cap_violations (collect_tree_caps tree) allowed with
+            | <> -> <>
+            | violations ->
+                <"spec " ++ target ++ ": capability audit FAILED: uses ["
+                 ++ join_bytes ", " violations ++ "] not in declared caps "
+                 ++ "[" ++ join_bytes ", " allowed ++ "]">)
+       | _ -> <>)
+  | _ -> <>
+
+def rec audit_specs defs specs =
+  match specs with
+  | <> -> <>
+  | <item, rest> ->
+      (match audit_spec defs item with
+       | <> -> audit_specs defs rest
+       | err -> err)
+
+def rec declared_caps accepts =
+  match accepts with
+  | <> -> <>
+  | <<"accept" | _label, caps, _thunk>, rest> ->
+      append_lists caps (declared_caps rest)
+  | _ -> <>
+
+def spec_declared_caps item =
+  match item with
+  | <"spec" | _target, _doc, _status, caps, accepts> ->
+      (match caps with
+       | <declared> -> append_lists declared (declared_caps accepts)
+       | _ -> declared_caps accepts)
+  | _ -> <>
+
+def rec unknown_caps declared =
+  match declared with
+  | <> -> <>
+  | <cap, rest> ->
+      (match cap_covers_any cap known_caps with
+       | true -> unknown_caps rest
+       | false -> cap :: unknown_caps rest)
+
+def check_known_spec item =
+  match item with
+  | <"spec" | target, _doc, _status, _caps, _accepts> ->
+      (match unknown_caps (spec_declared_caps item) with
+       | <> -> <>
+       | bad -> <"spec " ++ target ++ ": unknown capability " ++ join_bytes ", " bad>)
+  | _ -> <"malformed compiled spec">
+
+def rec check_known_caps specs =
+  match specs with
+  | <> -> <>
+  | <item, rest> ->
+      (match check_known_spec item with
+       | <> -> check_known_caps rest
+       | err -> err)
+
+def rec list_length items =
+  match items with
+  | <> -> 0
+  | <_, rest> -> 1 + list_length rest
+
+def rec insert_kv pair items =
+  match <pair, items> with
+  | <<key, _>, <>> -> [pair]
+  | <<key, _>, <<head_key, _>, _>> ->
+      (match bytes_before key head_key with
+       | true -> pair :: items
+       | false ->
+           (match items with
+            | <head, rest> -> head :: insert_kv pair rest
+            | _ -> [pair]))
+  | _ -> [pair]
+
+def rec sort_kv items =
+  match items with
+  | <> -> <>
+  | <head, rest> -> insert_kv head (sort_kv rest)
+
+def parse_pkg_tree tree =
+  match tree with
+  | <"pkg", <name, <version, <deps, <_spec, defs>>>>> ->
+      <true, <"pkginfo" | as_bytes name, as_bytes version, prim("tree.hash", tree), deps, defs>>
+  | _ -> bad "invalid package tree"
+
+def rec parse_pkg_trees trees =
+  match trees with
+  | <> -> <true, <>>
+  | <tree, rest> ->
+      (match parse_pkg_tree tree with
+       | <true, info> ->
+           (match parse_pkg_trees rest with
+            | <true, infos> -> <true, info :: infos>
+            | err -> err)
+       | err -> err)
+
+def rec find_pkg name infos =
+  match infos with
+  | <> -> false
+  | <<"pkginfo" | pkg_name, _v, _h, _d, _defs>, _> when pkg_name == name ->
+      (match infos with
+       | <info, _> -> <true, info>
+       | _ -> false)
+  | <_, rest> -> find_pkg name rest
+
+def add_pkg_info info acc =
+  match info with
+  | <"pkginfo" | name, _v, hash, _d, _defs> ->
+      (match find_pkg name acc with
+       | <true, <"pkginfo" | _n, _v2, seen, _d2, _defs2>> ->
+           (match seen == hash with
+            | true -> <true, acc>
+            | false -> bad ("conflicting dependency hashes for " ++ name))
+       | _ -> <true, append_lists acc [info]>)
+  | _ -> bad "invalid package tree"
+
+def rec dedup_pkg_infos infos acc =
+  match infos with
+  | <> -> <true, acc>
+  | <info, rest> ->
+      (match add_pkg_info info acc with
+       | <true, next> -> dedup_pkg_infos rest next
+       | err -> err)
+
+def rec deps_arg_of infos =
+  match infos with
+  | <> -> <>
+  | <<"pkginfo" | name, _v, hash, _d, defs>, rest> ->
+      <name, <hash, defs>> :: deps_arg_of rest
+  | _ -> <>
+
+def rec validate_pins infos pins =
+  match pins with
+  | <> -> <true, <>>
+  | <<name, hash>, rest> ->
+      (match find_pkg name infos with
+       | <true, <"pkginfo" | _n, _v, seen, _d, _defs>> ->
+           (match as_bytes hash == seen with
+            | true -> validate_pins infos rest
+            | false ->
+                bad ("compiled dependency pin " ++ name ++ " does not match the provided bundle"))
+       | _ ->
+           bad ("compiled dependency pin " ++ as_bytes name ++ " was not provided"))
+  | _ -> bad "malformed dependency pins"
+
+def rec source_import_names items =
+  match items with
+  | <> -> <>
+  | <<"import" | name, _symbols>, rest> -> as_bytes name :: source_import_names rest
+  | <_, rest> -> source_import_names rest
+
+def import_names_of source =
+  match lex source with
+  | <true, tokens> ->
+      (match parse_items tokens with
+       | <true, items> -> source_import_names items
+       | _ -> <>)
+  | _ -> <>
+
+def rec pkg_name_list infos =
+  match infos with
+  | <> -> <>
+  | <<"pkginfo" | name, _v, _h, _d, _defs>, rest> -> name :: pkg_name_list rest
+  | _ -> <>
+
+def select_auto_one explicit stdlib name acc =
+  match string_member name explicit || string_member name (pkg_name_list acc) with
+  | true -> <true, acc>
+  | false ->
+      (match find_pkg name stdlib with
+       | <true, info> -> <true, append_lists acc [info]>
+       | _ -> bad ("stdlib dep error: " ++ name ++ " is not in the verified bundle set"))
+
+def rec select_auto_deps explicit stdlib names acc =
+  match names with
+  | <> -> <true, acc>
+  | <name, rest> ->
+      (match select_auto_one explicit stdlib name acc with
+       | <true, next> -> select_auto_deps explicit stdlib rest next
+       | err -> err)
+
+def is_space c = c == 32 || c == 9 || c == 10 || c == 13
+
+def rec skip_comment_line state =
+  match state with
+  | <text, i> ->
+      let c = prim("bytes.at", text, i) in
+      (match c < 0 || c == 10 with
+       | true -> i
+       | false -> skip_comment_line (<text, i + 1>))
+  | _ -> 0
+
+def rec skip_junk state =
+  match state with
+  | <text, i> ->
+      let c = prim("bytes.at", text, i) in
+      (match c < 0 || not (is_space c || c == 35) with
+       | true -> i
+       | false ->
+           (match c == 35 with
+            | true -> skip_junk (<text, skip_comment_line (<text, i>)>)
+            | false -> skip_junk (<text, i + 1>)))
+  | _ -> 0
+
+def rec token_end state =
+  match state with
+  | <text, i> ->
+      let c = prim("bytes.at", text, i) in
+      (match c < 0 || is_space c || c == 35 with
+       | true -> i
+       | false -> token_end (<text, i + 1>))
+  | _ -> 0
+
+def next_token state =
+  match state with
+  | <text, from> ->
+      let start = skip_junk (<text, from>) in
+      (match prim("bytes.at", text, start) < 0 with
+       | true -> <>
+       | false ->
+           let stop = token_end (<text, start>) in
+           <<prim("bytes.slice", text, start, stop - start), stop>>)
+  | _ -> <>
+
+def rec reverse_list items =
+  match items with
+  | <<>, out> -> out
+  | <<head, tail>, out> -> reverse_list (<tail, <head, out>>)
+
+def tokenize text =
+  let rec go state =
+    match state with
+    | <from, acc> ->
+        (match next_token (<text, from>) with
+         | <<token, next>> -> go (<next, token :: acc>)
+         | _ -> reverse_list (<acc, <>>))
+  in
+  go (<0, <>>)
+
+def rec pair_tokens tokens =
+  match tokens with
+  | <> -> <true, <>>
+  | <key, <value, rest>> ->
+      (match pair_tokens rest with
+       | <true, pairs> -> <true, <<key, value>, pairs>>
+       | err -> err)
+  | _ -> bad "malformed key/value text"
+
+def rec pair_values pairs =
+  match pairs with
+  | <> -> <>
+  | <<_key, value>, rest> -> value :: pair_values rest
+  | _ -> <>
+
+def rec info_hashes infos =
+  match infos with
+  | <> -> <>
+  | <<"pkginfo" | _n, _v, hash, _d, _defs>, rest> -> hash :: info_hashes rest
+  | _ -> <>
+
+def check_order infos order =
+  match infos with
+  | <> -> <true, <>>
+  | _ ->
+      (match pair_tokens (tokenize order) with
+       | <true, pairs> ->
+           let listed = sort_strings (pair_values pairs) in
+           let actual = sort_strings (info_hashes infos) in
+           (match join_bytes "\n" listed == join_bytes "\n" actual with
+            | true -> <true, <>>
+            | false -> bad "seed bundle hash mismatch against bundles.order")
+       | _ -> bad "invalid bundles.order line")
+
+def rec encode_specs_out specs =
+  match specs with
+  | <> -> <>
+  | <<"spec" | name, doc, status, _caps, checks>, rest> ->
+      <"spec" | name, doc, status, checks> :: encode_specs_out rest
+  | _ -> <>
+
+def spec_tree_of defs specs =
+  match specs with
+  | <> ->
+      (match find "pkg_spec" defs with
+       | <true, tree> -> tree
+       | _ -> <>)
+  | _ -> <"specs", encode_specs_out specs>
+
+def rec spec_targets specs =
+  match specs with
+  | <> -> <>
+  | <<"spec" | target, _doc, _status, _caps, _accepts>, rest> ->
+      target :: spec_targets rest
+  | _ -> <>
+
+def rec filter_exported defs exports targets =
+  match defs with
+  | <> -> <>
+  | <<key, value>, rest> ->
+      (match string_member key exports || string_member key targets with
+       | true -> <key, value> :: filter_exported rest exports targets
+       | false -> filter_exported rest exports targets)
+  | _ -> <>
+
+def exported_defs defs exports specs =
+  match exports with
+  | <> -> defs
+  | _ -> filter_exported defs exports (spec_targets specs)
+
+def gate_chain defs specs =
+  match check_known_caps specs with
+  | <> ->
+      (match audit_specs defs specs with
+       | <> -> verify_specs specs
+       | err -> err)
+  | err -> err
+
+def build_pkg_tree name version defs exports specs pins =
+  <"pkg",
+    <as_bytes name,
+      <as_bytes version,
+        <sort_kv pins,
+          <spec_tree_of defs specs,
+            sort_kv (exported_defs defs exports specs)>>>>>
+
+def finalize_module name version infos module_tree =
+  match module_tree with
+  | <"module" | defs, exports, specs, pins> ->
+      (match validate_pins infos pins with
+       | <true, _> ->
+           (match gate_chain defs specs with
+            | <> -> <true, build_pkg_tree name version defs exports specs pins>
+            | <message> -> bad message
+            | _ -> bad "packaging gate failed")
+       | err -> err)
+  | _ -> bad "compiled module has the wrong shape"
+
+-- The rim performs the capability walk itself at handle level (a Tuna walk
+-- over a large def tree costs orders of magnitude more fuel than the
+-- host's physical-identity scan).  The plan entry returns the def trees
+-- that need scanning, in spec order; the rim returns, per tree, the list
+-- of primitive names used; the apply entry judges coverage.
+def rec audit_targets defs specs =
+  match specs with
+  | <> -> <>
+  | <<"spec" | target, _doc, _status, <_allowed>, _accepts>, rest> ->
+      (match find target defs with
+       | <true, tree> -> tree :: audit_targets defs rest
+       | _ -> audit_targets defs rest)
+  | <_, rest> -> audit_targets defs rest
+
+def prim_names_to_caps names =
+  sort_uniq_strings (collect_caps_of names)
+
+def audit_result_one item names =
+  match item with
+  | <"spec" | target, _doc, _status, <allowed>, _accepts> ->
+      (match cap_violations (prim_names_to_caps names) allowed with
+       | <> -> <>
+       | violations ->
+           <"spec " ++ target ++ ": capability audit FAILED: uses ["
+            ++ join_bytes ", " violations ++ "] not in declared caps "
+            ++ "[" ++ join_bytes ", " allowed ++ "]">)
+  | _ -> <>
+
+def audit_spec_result defs item results =
+  match item with
+  | <"spec" | target, _doc, _status, <_allowed>, _accepts> ->
+      (match find target defs with
+       | <true, _tree> ->
+           (match results with
+            | <names, rest> -> <audit_result_one item names, rest>
+            | _ -> <<"capability scan results missing">, results>)
+       | _ -> <<>, results>)
+  | _ -> <<>, results>
+
+def rec audit_specs_with_results defs specs results =
+  match specs with
+  | <> -> <>
+  | <item, rest> ->
+      (match audit_spec_result defs item results with
+       | <<>, remaining> -> audit_specs_with_results defs rest remaining
+       | <err, _remaining> -> err
+       | _ -> <"capability audit failed">)
+
+def audit_plan_gate defs specs =
+  match check_known_caps specs with
+  | <> -> verify_specs specs
+  | err -> err
+
+def plan_module infos module_tree =
+  match module_tree with
+  | <"module" | defs, _exports, specs, pins> ->
+      (match validate_pins infos pins with
+       | <true, _> ->
+           (match audit_plan_gate defs specs with
+            | <> -> pack_ok (audit_targets defs specs)
+            | <message> -> pack_error message
+            | _ -> pack_error "packaging gate failed")
+       | <false, message> -> pack_error message
+       | _ -> pack_error "dependency error")
+  | _ -> pack_error "compiled module has the wrong shape"
+
+def apply_module name version infos module_tree results =
+  match module_tree with
+  | <"module" | defs, exports, specs, pins> ->
+      (match validate_pins infos pins with
+       | <true, _> ->
+           (match audit_specs_with_results defs specs results with
+            | <> -> pack_ok (build_pkg_tree name version defs exports specs pins)
+            | <message> -> pack_error message
+            | _ -> pack_error "capability audit failed")
+       | <false, message> -> pack_error message
+       | _ -> pack_error "dependency error")
+  | _ -> pack_error "compiled module has the wrong shape"
+
+def error_text err =
+  match err with
+  | <"missing_import_package" | name> ->
+      "import error: dependency package not provided: " ++ as_bytes name
+  | <"missing_import_symbol" | name> ->
+      "import error: symbol not exported by package: " ++ as_bytes name
+  | <"duplicate_import_binding" | name> ->
+      "import error: duplicate binding: " ++ as_bytes name
+  | <"unknown_primitive" | name> ->
+      "compile error: unknown primitive: " ++ as_bytes name
+  | <"unbound_variable" | name> ->
+      "compile error: unbound variable: " ++ as_bytes name
+  | <"accept_error" | label, _msg> ->
+      "compile error: accept failed to compile: " ++ as_bytes label
+  | _ -> as_bytes err
+
+
+def resolve_infos dep_infos stdlib_infos order source =
+  match check_order stdlib_infos order with
+  | <true, _> ->
+      (match dedup_pkg_infos dep_infos [] with
+       | <true, explicit> ->
+           (match select_auto_deps (pkg_name_list explicit) stdlib_infos
+                    (import_names_of source) [] with
+            | <true, auto> -> dedup_pkg_infos (append_lists explicit auto) []
+            | err -> err)
+       | err -> err)
+  | err -> err
+
+def compile_resolved dep_infos stdlib_infos order source =
+  match resolve_infos dep_infos stdlib_infos order source with
+  | <true, infos> ->
+      (match compile_package pack_prims (deps_arg_of infos) source with
+       | <true, module_tree> -> pack_ok module_tree
+       | <false, err> -> pack_error (error_text err)
+       | _ -> pack_error "compile error")
+  | <false, message> -> pack_error message
+  | _ -> pack_error "dependency error"
+
+def finish_resolved dep_infos stdlib_infos order name version source module_tree =
+  match resolve_infos dep_infos stdlib_infos order source with
+  | <true, infos> ->
+      (match finalize_module name version infos module_tree with
+       | <true, pkg_tree> -> pack_ok pkg_tree
+       | <false, message> -> pack_error message
+       | _ -> pack_error "packaging failed")
+  | <false, message> -> pack_error message
+  | _ -> pack_error "dependency error"
+
+def parse_and_compile dep_trees stdlib_trees order source =
+  match parse_pkg_trees dep_trees with
+  | <true, dep_infos> ->
+      (match parse_pkg_trees stdlib_trees with
+       | <true, stdlib_infos> ->
+           compile_resolved dep_infos stdlib_infos order source
+       | <false, message> -> pack_error ("seed bundle error: " ++ message)
+       | _ -> pack_error "seed bundle error")
+  | <false, message> -> pack_error ("pack dep error: " ++ message)
+  | _ -> pack_error "pack dep error"
+
+def parse_and_finish dep_trees stdlib_trees order name version source module_tree =
+  match parse_pkg_trees dep_trees with
+  | <true, dep_infos> ->
+      (match parse_pkg_trees stdlib_trees with
+       | <true, stdlib_infos> ->
+           finish_resolved dep_infos stdlib_infos order name version source module_tree
+       | <false, message> -> pack_error ("seed bundle error: " ++ message)
+       | _ -> pack_error "seed bundle error")
+  | <false, message> -> pack_error ("pack dep error: " ++ message)
+  | _ -> pack_error "pack dep error"
+
+-- Pack one Tuna source file from already-decoded dependency package trees.
+-- [order] is the bundles.order text pinning the stdlib trees (or <> when
+-- stdlib autoload is disabled).  Returns <"ok" | pkg_tree> on success or
+-- <"error" | message> with the same accept/reject outcome as the host.
+export def pack_source dep_trees stdlib_trees order name version source =
+  match parse_and_compile dep_trees stdlib_trees order source with
+  | <"ok" | module_tree> ->
+      parse_and_finish dep_trees stdlib_trees order name version source module_tree
+  | other -> other
+
+def pack_runtime_version = "0.3.0"
+
+def manifest_field fields key =
+  match find key fields with
+  | <true, value> -> <as_bytes value>
+  | _ -> <>
+
+def require_field fields key =
+  match manifest_field fields key with
+  | <value> -> <true, value>
+  | _ -> bad ("toolchain manifest: missing " ++ key)
+
+def toolchain_root_of fields =
+  match require_field fields "compiler_root" with
+  | <true, compiler_root> ->
+      (match require_field fields "package_compiler_root" with
+       | <true, pkg_root> ->
+           (match require_field fields "primitive_registry" with
+            | <true, registry> ->
+                (match require_field fields "runtime_version" with
+                 | <true, version> ->
+                     <true, prim("bytes.sha256",
+                       "tcvm-toolchain-v1\x00" ++ compiler_root ++ "\x00"
+                       ++ pkg_root ++ "\x00" ++ registry ++ "\x00" ++ version)>
+                 | err -> err)
+            | err -> err)
+       | err -> err)
+  | err -> err
+
+def defs_contain defs name =
+  match find name defs with
+  | <true, _> -> true
+  | _ -> false
+
+def check_compiler_pkg info fields =
+  match info with
+  | <"pkginfo" | name, _v, hash, _deps, defs> ->
+      (match require_field fields "compiler_root" with
+       | <true, root> ->
+           (match name == "core/compiler" && hash == root
+                  && defs_contain defs "compile_source"
+                  && defs_contain defs "compile_expr_source" with
+            | true -> <true, <>>
+            | false -> bad "toolchain compiler package is not the pinned core/compiler")
+       | err -> err)
+  | _ -> bad "invalid compiler package tree"
+
+def check_self_pkg info fields =
+  match info with
+  | <"pkginfo" | name, _v, hash, deps, defs> ->
+      (match require_field fields "package_compiler_root" with
+       | <true, root> ->
+           (match require_field fields "compiler_root" with
+            | <true, compiler_root> ->
+                (match find "core/compiler" deps with
+                 | <true, pin> ->
+                     (match name == "core/compiler-package" && hash == root
+                            && as_bytes pin == compiler_root
+                            && defs_contain defs "compile_package"
+                            && defs_contain defs "compile_program_source"
+                            && defs_contain defs "pack_main"
+                            && defs_contain defs "pack_compile_main"
+                            && defs_contain defs "pack_finish_plan"
+                            && defs_contain defs "pack_finish_apply" with
+                      | true -> <true, <>>
+                      | false ->
+                          bad "toolchain package compiler is not pinned to core/compiler")
+                 | _ -> bad "core/compiler-package is not pinned to the toolchain compiler")
+            | err -> err)
+       | err -> err)
+  | _ -> bad "invalid compiler-package tree"
+
+def validate_toolchain compiler_pkg self_pkg manifest =
+  match pair_tokens (tokenize manifest) with
+  | <true, fields> ->
+      (match manifest_field fields "format" with
+       | <"1"> ->
+           (match manifest_field fields "runtime_version" with
+            | <version> ->
+                (match version == pack_runtime_version with
+                 | false ->
+                     bad ("toolchain runtime " ++ version
+                          ++ " is incompatible with tcvm " ++ pack_runtime_version)
+                 | true ->
+                     (match manifest_field fields "primitive_registry" with
+                      | <registry> ->
+                          (match registry == prim("bytes.sha256", join_bytes "\n" all_prim_names) with
+                           | false -> bad "primitive registry mismatch"
+                           | true ->
+                               (match toolchain_root_of fields with
+                                | <true, root> ->
+                                    (match manifest_field fields "root" with
+                                     | <expected> ->
+                                         (match root == expected with
+                                          | false -> bad "toolchain root does not match its contents"
+                                          | true ->
+                                              (match parse_pkg_tree compiler_pkg with
+                                               | <true, compiler_info> ->
+                                                   (match check_compiler_pkg compiler_info fields with
+                                                    | <true, _> ->
+                                                        (match parse_pkg_tree self_pkg with
+                                                         | <true, self_info> ->
+                                                             check_self_pkg self_info fields
+                                                         | err -> err)
+                                                    | err -> err)
+                                               | err -> err))
+                                     | _ -> bad "toolchain manifest: missing root")
+                                | err -> err))
+                      | _ -> bad "toolchain manifest: missing primitive_registry"))
+            | _ -> bad "toolchain manifest: missing runtime_version")
+       | _ -> bad "unsupported toolchain manifest format")
+  | _ -> bad "invalid toolchain manifest"
+
+-- Full native pack entry.  [args] is
+--   <"pack_args" | name, version, source, dep_pkg_trees, stdlib_pkg_trees,
+--                  compiler_pkg_tree, self_pkg_tree, toolchain_manifest, bundles_order>
+-- exactly as assembled by the rim from files it read.  Returns the same
+-- <"ok" | pkg_tree> | <"error" | message> shape as pack_source.
+export def pack_main args =
+  match args with
+  | <"pack_args" | name, version, source, deps, stdlib, compiler, self_pkg, manifest, order> ->
+      (match validate_toolchain compiler self_pkg manifest with
+       | <true, _> -> pack_source deps stdlib order name version source
+       | <false, message> -> pack_error ("compiler error: " ++ message)
+       | _ -> pack_error "compiler error: invalid toolchain")
+  | _ -> pack_error "invalid pack arguments"
+
+-- Two-phase entries used by the rim so compilation keeps the host's fuel
+-- boundary while the (separately expensive) audit and spec gate run with
+-- their own budget in a fresh VM, mirroring the host split between the
+-- fuelled compiler eval, the OCaml audit, and per-accept budgets.
+export def pack_compile_main args =
+  match args with
+  | <"pack_args" | _name, _version, source, deps, stdlib, compiler, self_pkg, manifest, order> ->
+      (match validate_toolchain compiler self_pkg manifest with
+       | <true, _> -> parse_and_compile deps stdlib order source
+       | <false, message> -> pack_error ("compiler error: " ++ message)
+       | _ -> pack_error "compiler error: invalid toolchain")
+  | _ -> pack_error "invalid pack arguments"
+
+export def pack_finish_main pair =
+  match pair with
+  | << "pack_args" | name, version, source, deps, stdlib, compiler, self_pkg, manifest, order>,
+     module_tree> ->
+      (match validate_toolchain compiler self_pkg manifest with
+       | <true, _> ->
+           parse_and_finish deps stdlib order name version source module_tree
+       | <false, message> -> pack_error ("compiler error: " ++ message)
+       | _ -> pack_error "compiler error: invalid toolchain")
+  | _ -> pack_error "invalid pack arguments"
+
+export def pack_finish_plan pair =
+  match pair with
+  | << "pack_args" | _name, _version, source, deps, stdlib, compiler, self_pkg, manifest, order>,
+     module_tree> ->
+      (match validate_toolchain compiler self_pkg manifest with
+       | <true, _> ->
+           (match parse_pkg_trees deps with
+            | <true, dep_infos> ->
+                (match parse_pkg_trees stdlib with
+                 | <true, stdlib_infos> ->
+                     (match resolve_infos dep_infos stdlib_infos order source with
+                      | <true, infos> -> plan_module infos module_tree
+                      | <false, message> -> pack_error message
+                      | _ -> pack_error "dependency error")
+                 | <false, message> -> pack_error ("seed bundle error: " ++ message)
+                 | _ -> pack_error "seed bundle error")
+            | <false, message> -> pack_error ("pack dep error: " ++ message)
+            | _ -> pack_error "pack dep error")
+       | <false, message> -> pack_error ("compiler error: " ++ message)
+       | _ -> pack_error "compiler error: invalid toolchain")
+  | _ -> pack_error "invalid pack arguments"
+
+export def pack_finish_apply pair =
+  match pair with
+  | <<< "pack_args" | name, version, source, deps, stdlib, compiler, self_pkg, manifest, order>,
+      module_tree>, results> ->
+      (match validate_toolchain compiler self_pkg manifest with
+       | <true, _> ->
+           (match parse_pkg_trees deps with
+            | <true, dep_infos> ->
+                (match parse_pkg_trees stdlib with
+                 | <true, stdlib_infos> ->
+                     (match resolve_infos dep_infos stdlib_infos order source with
+                      | <true, infos> ->
+                          apply_module name version infos module_tree results
+                      | <false, message> -> pack_error message
+                      | _ -> pack_error "dependency error")
+                 | <false, message> -> pack_error ("seed bundle error: " ++ message)
+                 | _ -> pack_error "seed bundle error")
+            | <false, message> -> pack_error ("pack dep error: " ++ message)
+            | _ -> pack_error "pack dep error")
+       | <false, message> -> pack_error ("compiler error: " ++ message)
+       | _ -> pack_error "compiler error: invalid toolchain")
+  | _ -> pack_error "invalid pack arguments"
+
+-- ── Manifest sexp and --stats rendering (host: Tuna_pkg.manifest_sexp) ───
+
+def hex_digit n = prim("bytes.slice", "0123456789abcdef", n, 1)
+
+def escape_char text i =
+  let c = prim("bytes.at", text, i) in
+  match c == 34 with
+  | true -> "\\\""
+  | false ->
+      (match c == 92 with
+       | true -> "\\\\"
+       | false ->
+           (match c == 10 with
+            | true -> "\\n"
+            | false ->
+                (match c == 13 with
+                 | true -> "\\r"
+                 | false ->
+                     (match c == 9 with
+                      | true -> "\\t"
+                      | false ->
+                          (match c < 32 || c >= 127 with
+                           | true -> "\\x" ++ hex_digit (c / 16) ++ hex_digit (c % 16)
+                           | false -> prim("bytes.slice", text, i, 1))))))
+
+def escape_string text =
+  let rec go state =
+    match state with
+    | <i, out> ->
+        (match prim("bytes.at", text, i) < 0 with
+         | true -> "\"" ++ out ++ "\""
+         | false -> go (<i + 1, out ++ escape_char text i>))
+  in
+  go (<0, "">)
+
+def pad_right text width =
+  let rec go out =
+    match prim("bytes.len", out) >= width with
+    | true -> out
+    | false -> go (out ++ " ")
+  in
+  go text
+
+def rec manifest_kv_hashes items =
+  match items with
+  | <> -> <>
+  | <<key, value>, rest> ->
+      ("(" ++ escape_string (as_bytes key) ++ " "
+       ++ escape_string (prim("tree.hash", value)) ++ ")")
+      :: manifest_kv_hashes rest
+  | _ -> <>
+
+def rec manifest_kv_strings items =
+  match items with
+  | <> -> <>
+  | <<key, value>, rest> ->
+      ("(" ++ escape_string (as_bytes key) ++ " "
+       ++ escape_string (as_bytes value) ++ ")")
+      :: manifest_kv_strings rest
+  | _ -> <>
+
+-- Hash-keyed int map for DAG statistics.
+def rec hash_map_lookup key map =
+  match map with
+  | <> -> <>
+  | <"map" | mid, value, left, right> ->
+      (match key == mid with
+       | true -> <value>
+       | false ->
+           (match bytes_before key mid with
+            | true -> hash_map_lookup key left
+            | false -> hash_map_lookup key right))
+  | _ -> <>
+
+def rec hash_map_insert key value map =
+  match map with
+  | <> -> <"map" | key, value, <>, <>>
+  | <"map" | mid, old, left, right> ->
+      (match key == mid with
+       | true -> <"map" | mid, value, left, right>
+       | false ->
+           (match bytes_before key mid with
+            | true -> <"map" | mid, old, hash_map_insert key value left, right>
+            | false -> <"map" | mid, old, left, hash_map_insert key value right>))
+  | _ -> <"map" | key, value, <>, <>>
+
+def int_max a b =
+  match a >= b with
+  | true -> a
+  | false -> b
+
+def rec dag_height tree heights =
+  match tree with
+  | <> -> <1, heights>
+  | _ ->
+      let key = prim("tree.hash", tree) in
+      (match hash_map_lookup key heights with
+       | <found> -> <found, heights>
+       | _ ->
+           (match tree with
+            | <a> ->
+                (match dag_height a heights with
+                 | <h, next> -> <h + 1, hash_map_insert key (h + 1) next>
+                 | _ -> <1, heights>)
+            | <a, b> ->
+                (match dag_height a heights with
+                 | <ha, after_a> ->
+                     (match dag_height b after_a with
+                      | <hb, after_b> ->
+                          let h = int_max ha hb + 1 in
+                          <h, hash_map_insert key h after_b>
+                      | _ -> <1, heights>)
+                 | _ -> <1, heights>)
+            | _ -> <1, heights>))
+
+def dag_visit tree state =
+  match <tree, state> with
+  | <<>, <"dag" | stack, seen, heights, nodes, refs, depth_max, leaf_seen, depth>> ->
+      (match leaf_seen with
+       | true ->
+           <"dag" | stack, seen, heights, nodes, refs + 1,
+             int_max depth_max depth, true>
+       | false ->
+           <"dag" | stack, seen, heights, nodes + 1, refs + 1,
+             int_max depth_max depth, true>)
+  | _ -> state
+
+def dag_push tree state =
+  match <tree, state> with
+  | <<child>, <"dag" | stack, seen, heights, nodes, refs, depth_max, leaf_seen, depth>> ->
+      <"dag" | <<child, depth + 1>, stack>, seen, heights, nodes, refs, depth_max, leaf_seen>
+  | <<a, b>, <"dag" | stack, seen, heights, nodes, refs, depth_max, leaf_seen, depth>> ->
+      <"dag" | <<a, depth + 1>, <<b, depth + 1>, stack>>, seen, heights,
+        nodes, refs, depth_max, leaf_seen>
+  | _ -> state
+
+def dag_step state =
+  match state with
+  | <"dag" | <<tree, depth>, rest>, seen, heights, nodes, refs, depth_max, leaf_seen> ->
+      (match tree with
+       | <> ->
+           dag_visit tree
+             (<"dag" | rest, seen, heights, nodes, refs, depth_max, leaf_seen, depth>)
+       | _ ->
+           let key = prim("tree.hash", tree) in
+           (match dag_height tree heights with
+            | <h, next_heights> ->
+                let deeper = int_max depth_max (depth + h - 1) in
+                (match hash_set_member key seen with
+                 | true ->
+                     <"dag" | rest, seen, next_heights, nodes, refs + 1, deeper, leaf_seen>
+                 | false ->
+                     dag_push tree
+                       (<"dag" | rest, hash_set_insert key seen, next_heights,
+                          nodes + 1, refs + 1, deeper, leaf_seen, depth>))
+            | _ -> state))
+  | _ -> state
+
+def dag_stats tree =
+  let rec go state =
+    match state with
+    | <"dag" | <>, _seen, _heights, nodes, refs, depth_max, _leaf> ->
+        <nodes, refs - nodes, depth_max>
+    | _ -> go (dag_step state)
+  in
+  go (<"dag" | [<tree, 0>], <>, <>, 0, 0, 0, false>)
+
+def raw_step state =
+  match state with
+  | <"raw" | <tree, rest>, count> ->
+      (match count >= 1000000 with
+       | true -> <"raw" | <>, count, true>
+       | false ->
+           (match tree with
+            | <> -> <"raw" | rest, count + 1>
+            | <child> -> <"raw" | <child, rest>, count + 1>
+            | <a, b> -> <"raw" | <a, <b, rest>>, count + 1>
+            | _ -> <"raw" | rest, count + 1>))
+  | _ -> state
+
+def raw_size tree =
+  let rec go state =
+    match state with
+    | <"raw" | <>, count, exceeded> -> <count, exceeded>
+    | <"raw" | <>, count> -> <count, false>
+    | _ -> go (raw_step state)
+  in
+  go (<"raw" | [tree], 0>)
+
+def raw_text tree =
+  match raw_size tree with
+  | <count, true> -> ">" ++ prim("int.to_bytes", count)
+  | <count, _> -> prim("int.to_bytes", count)
+  | _ -> "0"
+
+def stats_of name tree root tpack_len =
+  match dag_stats tree with
+  | <nodes, shared, depth> ->
+      "package " ++ name ++ " root=" ++ root
+      ++ " tpack_bytes=" ++ prim("int.to_bytes", tpack_len)
+      ++ " raw_nodes=" ++ raw_text tree
+      ++ " dag_nodes=" ++ prim("int.to_bytes", nodes)
+      ++ " shared_refs=" ++ prim("int.to_bytes", shared)
+      ++ " depth=" ++ prim("int.to_bytes", depth) ++ "\n"
+  | _ -> ""
+
+def rec def_stats_lines defs =
+  match defs with
+  | <> -> ""
+  | <<key, tree>, rest> ->
+      (match dag_stats tree with
+       | <nodes, shared, depth> ->
+           "def " ++ pad_right (as_bytes key) 32
+           ++ " raw_nodes=" ++ pad_right (raw_text tree) 10
+           ++ " dag_nodes=" ++ pad_right (prim("int.to_bytes", nodes)) 8
+           ++ " shared_refs=" ++ pad_right (prim("int.to_bytes", shared)) 8
+           ++ " depth=" ++ prim("int.to_bytes", depth) ++ "\n"
+           ++ def_stats_lines rest
+       | _ -> def_stats_lines rest)
+  | _ -> ""
+
+-- Renders the manifest sexp the host prints after a successful pack, plus
+-- the --stats report.  [arg] is <pkg_tree, tpack_byte_count>; the result
+-- is <manifest_bytes, stats_bytes>.
+spec escape_string
+  "S-expression string escaping (host: Tuna_ast.escape_string)."
+  status implemented
+  caps []
+  accept "quotes and escapes" =
+    escape_string "a\"b\\c\nd" == "\"a\\\"b\\\\c\\nd\""
+  accept "hex escapes non-printables" =
+    escape_string "\x01\x7f" == "\"\\x01\\x7f\""
+
+spec tokenize
+  "Whitespace/comment tokenizer for toolchain manifests and bundles.order."
+  status implemented
+  caps []
+  accept "splits fields and skips comments" =
+    tokenize "root abc # note\nformat 1\n" == ["root"; "abc"; "format"; "1"]
+
+export def pack_manifest arg =
+  match arg with
+  | <tree, <tpack_len, want_stats>> ->
+      (match tree with
+       | <"pkg", <name, <version, <deps, <spec_tree, defs>>>>> ->
+           let root = prim("tree.hash", tree) in
+           let name_b = as_bytes name in
+           let manifest =
+             "(package\n  (name " ++ escape_string name_b
+             ++ ")\n  (version " ++ escape_string (as_bytes version)
+             ++ ")\n  (root_hash " ++ escape_string root
+             ++ ")\n  (spec_hash " ++ escape_string (prim("tree.hash", spec_tree))
+             ++ ")\n  (tpack_bytes " ++ prim("int.to_bytes", tpack_len)
+             ++ ")\n  (deps " ++ join_bytes " " (manifest_kv_strings deps)
+             ++ ")\n  (defs " ++ join_bytes " " (manifest_kv_hashes defs) ++ "))\n"
+           in
+           <manifest,
+             (match want_stats == 0 with
+              | true -> ""
+              | false ->
+                  stats_of (name_b ++ "@" ++ as_bytes version) tree root tpack_len
+                  ++ def_stats_lines defs)>
+       | _ -> <"", "">)
+  | _ -> <"", "">

@@ -1,0 +1,1 @@
+Use ./bin/tuna and ./bin/tcvm in this directory. Never search PATH, other projects, or caches for a compiler. Keep the compiler and VM sources in Tuna. Run ./test and use ./bootstrap for the full fixed-point check. Report any failures without switching to a host compiler.

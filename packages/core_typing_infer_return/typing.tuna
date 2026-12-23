@@ -1,0 +1,289 @@
+-- core/typing_infer_return: return/continuation transition for core/typing.
+-- Internal implementation package for core/typing.
+
+import "core/std" [list_rev]
+import "core/typing_kernel" [
+  ty_bool as k_ty_bool,
+  ty_nat as k_ty_nat,
+  ty_string as k_ty_string,
+  ty_tree as k_ty_tree,
+  ty_unit as k_ty_unit,
+  ty_var as k_ty_var,
+  ty_list as k_ty_list,
+  ty_fun as k_ty_fun,
+  ty_record as k_ty_record,
+  ty_open_record as k_ty_open_record,
+  typing_subst_apply as k_typing_subst_apply,
+  typing_unify as k_typing_unify,
+  typing_unify_with_id as k_typing_unify_with_id,
+  typing_generalize as k_typing_generalize,
+  typing_env_extend as k_typing_env_extend,
+  typing_field_lookup as k_typing_field_lookup
+]
+
+def ty_bool = k_ty_bool
+def ty_nat = k_ty_nat
+def ty_string = k_ty_string
+def ty_tree = k_ty_tree
+def ty_unit = k_ty_unit
+def ty_var id = k_ty_var id
+def ty_list elem = k_ty_list elem
+def ty_fun dom cod = k_ty_fun dom cod
+def ty_record fields = k_ty_record fields
+def ty_open_record fields tail = k_ty_open_record fields tail
+def typing_subst_apply subst ty = k_typing_subst_apply subst ty
+def typing_unify a b subst = k_typing_unify a b subst
+def typing_unify_with_id a b subst next_id = k_typing_unify_with_id a b subst next_id
+def typing_generalize env subst ty = k_typing_generalize env subst ty
+def typing_env_extend name scheme env = k_typing_env_extend name scheme env
+def typing_field_lookup name fields = k_typing_field_lookup name fields
+
+def typing_iok ty subst next_id = <"iok" | ty, subst, next_id>
+def typing_ierr err = <"ierr" | err>
+
+
+export def typing_check_binop op left_ty right_ty subst next_id =
+  match op with
+  | "+" ->
+      (match typing_unify left_ty ty_nat subst with
+       | <"ok" | s2> ->
+           (match typing_unify right_ty ty_nat s2 with
+            | <"ok" | s3> -> typing_iok ty_nat s3 next_id
+            | <"err" | err> -> typing_ierr err)
+       | <"err" | err> -> typing_ierr err)
+  | "-" ->
+      (match typing_unify left_ty ty_nat subst with
+       | <"ok" | s2> ->
+           (match typing_unify right_ty ty_nat s2 with
+            | <"ok" | s3> -> typing_iok ty_nat s3 next_id
+            | <"err" | err> -> typing_ierr err)
+       | <"err" | err> -> typing_ierr err)
+  | "*" ->
+      (match typing_unify left_ty ty_nat subst with
+       | <"ok" | s2> ->
+           (match typing_unify right_ty ty_nat s2 with
+            | <"ok" | s3> -> typing_iok ty_nat s3 next_id
+            | <"err" | err> -> typing_ierr err)
+       | <"err" | err> -> typing_ierr err)
+  | "/" ->
+      (match typing_unify left_ty ty_nat subst with
+       | <"ok" | s2> ->
+           (match typing_unify right_ty ty_nat s2 with
+            | <"ok" | s3> -> typing_iok ty_nat s3 next_id
+            | <"err" | err> -> typing_ierr err)
+       | <"err" | err> -> typing_ierr err)
+  | "%" ->
+      (match typing_unify left_ty ty_nat subst with
+       | <"ok" | s2> ->
+           (match typing_unify right_ty ty_nat s2 with
+            | <"ok" | s3> -> typing_iok ty_nat s3 next_id
+            | <"err" | err> -> typing_ierr err)
+       | <"err" | err> -> typing_ierr err)
+  | "<" ->
+      (match typing_unify left_ty ty_nat subst with
+       | <"ok" | s2> ->
+           (match typing_unify right_ty ty_nat s2 with
+            | <"ok" | s3> -> typing_iok ty_bool s3 next_id
+            | <"err" | err> -> typing_ierr err)
+       | <"err" | err> -> typing_ierr err)
+  | "<=" ->
+      (match typing_unify left_ty ty_nat subst with
+       | <"ok" | s2> ->
+           (match typing_unify right_ty ty_nat s2 with
+            | <"ok" | s3> -> typing_iok ty_bool s3 next_id
+            | <"err" | err> -> typing_ierr err)
+       | <"err" | err> -> typing_ierr err)
+  | ">" ->
+      (match typing_unify left_ty ty_nat subst with
+       | <"ok" | s2> ->
+           (match typing_unify right_ty ty_nat s2 with
+            | <"ok" | s3> -> typing_iok ty_bool s3 next_id
+            | <"err" | err> -> typing_ierr err)
+       | <"err" | err> -> typing_ierr err)
+  | ">=" ->
+      (match typing_unify left_ty ty_nat subst with
+       | <"ok" | s2> ->
+           (match typing_unify right_ty ty_nat s2 with
+            | <"ok" | s3> -> typing_iok ty_bool s3 next_id
+            | <"err" | err> -> typing_ierr err)
+       | <"err" | err> -> typing_ierr err)
+  | "&&" ->
+      (match typing_unify left_ty ty_bool subst with
+       | <"ok" | s2> ->
+           (match typing_unify right_ty ty_bool s2 with
+            | <"ok" | s3> -> typing_iok ty_bool s3 next_id
+            | <"err" | err> -> typing_ierr err)
+       | <"err" | err> -> typing_ierr err)
+  | "||" ->
+      (match typing_unify left_ty ty_bool subst with
+       | <"ok" | s2> ->
+           (match typing_unify right_ty ty_bool s2 with
+            | <"ok" | s3> -> typing_iok ty_bool s3 next_id
+            | <"err" | err> -> typing_ierr err)
+       | <"err" | err> -> typing_ierr err)
+  | "==" ->
+      (match typing_unify_with_id left_ty right_ty subst next_id with
+       | <"ok" | s2, n2> -> typing_iok ty_bool s2 n2
+       | <"err" | err> -> typing_ierr err)
+  | "!=" ->
+      (match typing_unify_with_id left_ty right_ty subst next_id with
+       | <"ok" | s2, n2> -> typing_iok ty_bool s2 n2
+       | <"err" | err> -> typing_ierr err)
+  | "++" ->
+      (match typing_unify left_ty ty_string subst with
+       | <"ok" | s2> ->
+           (match typing_unify right_ty ty_string s2 with
+            | <"ok" | s3> -> typing_iok ty_string s3 next_id
+            | <"err" | err> -> typing_ierr err)
+       | <"err" | err> -> typing_ierr err)
+  | _ -> typing_ierr <"unknown_operator" | op>
+
+def rec typing_infer_list infer_fn env subst next_id elem_ty exprs =
+  match exprs with
+  | [] -> <"iok" | subst, next_id>
+  | expr :: rest ->
+      (match infer_fn env subst next_id expr with
+       | <"iok" | actual, s2, n2> ->
+           (match typing_unify elem_ty actual s2 with
+            | <"ok" | s3> -> typing_infer_list infer_fn env s3 n2 elem_ty rest
+            | <"err" | err> -> typing_ierr err)
+       | err -> err)
+  | _ -> typing_ierr <"invalid_expression_list" |>
+
+def rec typing_infer_fields infer_fn env subst next_id fields =
+  match fields with
+  | [] -> typing_iok [] subst next_id
+  | <name, expr> :: rest ->
+      (match infer_fn env subst next_id expr with
+       | <"iok" | field_ty, s2, n2> ->
+           (match typing_infer_fields infer_fn env s2 n2 rest with
+            | <"iok" | field_tys, s3, n3> ->
+                typing_iok (<name, field_ty> :: field_tys) s3 n3
+            | err -> err)
+       | err -> err)
+  | _ -> typing_ierr <"invalid_record_fields" |>
+
+
+export def typing_return_step ty subst next_id cont =
+  match cont with
+  | [] -> <"done" | <"ok" | typing_subst_apply subst ty>>
+  | frame :: rest ->
+      (match frame with
+       | <"#k_lam" | param_ty> ->
+           <"next" | <"#return" | ty_fun param_ty ty, subst, next_id, rest>>
+       | <"#k_app_fn" | env, arg_expr> ->
+           <"next" |
+             <"#eval" | env, subst, next_id, arg_expr, <"#k_app_arg" | ty> :: rest>>
+       | <"#k_app_arg" | fn_ty> ->
+           let result_ty = ty_var next_id in
+           (match typing_unify_with_id fn_ty (ty_fun ty result_ty) subst (next_id + 1) with
+            | <"ok" | s2, n2> ->
+                <"next" | <"#return" | result_ty, s2, n2, rest>>
+            | <"err" | err> -> <"done" | <"err" | err>>)
+       | <"#k_let" | env, name, body> ->
+           let scheme = typing_generalize env subst ty in
+           let env2 = typing_env_extend name scheme env in
+           <"next" | <"#eval" | env2, subst, next_id, body, rest>>
+       | <"#k_let_rec" | env, name, fn_ty, ret_ty, rest_expr> ->
+           (match typing_unify_with_id ret_ty ty subst next_id with
+            | <"ok" | s2, n2> ->
+                let scheme = typing_generalize env s2 fn_ty in
+                let env2 = typing_env_extend name scheme env in
+                <"next" | <"#eval" | env2, s2, n2, rest_expr, rest>>
+            | <"err" | err> -> <"done" | <"err" | err>>)
+       | <"#k_if_cond" | env, then_expr, else_expr> ->
+           (match typing_unify ty ty_bool subst with
+            | <"ok" | s2> ->
+                <"next" |
+                  <"#eval" | env, s2, next_id, then_expr,
+                    <"#k_if_then" | env, else_expr> :: rest>>
+            | <"err" | err> -> <"done" | <"err" | err>>)
+       | <"#k_if_then" | env, else_expr> ->
+           <"next" |
+             <"#eval" | env, subst, next_id, else_expr, <"#k_if_else" | ty> :: rest>>
+       | <"#k_if_else" | then_ty> ->
+           (match typing_unify_with_id then_ty ty subst next_id with
+            | <"ok" | s2, n2> -> <"next" | <"#return" | then_ty, s2, n2, rest>>
+            | <"err" | err> -> <"done" | <"err" | err>>)
+       | <"#k_list" | env, elem_ty, remaining> ->
+           (match typing_unify_with_id elem_ty ty subst next_id with
+            | <"ok" | s2, n2> ->
+                (match remaining with
+                 | [] -> <"next" | <"#return" | ty_list elem_ty, s2, n2, rest>>
+                 | expr :: rest2 ->
+                     <"next" |
+                       <"#eval" | env, s2, n2, expr,
+                         <"#k_list" | env, elem_ty, rest2> :: rest>>
+                 | _ -> <"done" | <"err" | <"invalid_expression_list" |>>>)
+            | <"err" | err> -> <"done" | <"err" | err>>)
+       | <"#k_record" | env, name, remaining, rev> ->
+           let rev2 = <name, ty> :: rev in
+           (match remaining with
+            | [] ->
+                <"next" |
+                  <"#return" | ty_record (list_rev rev2), subst, next_id, rest>>
+            | <name2, expr2> :: rest2 ->
+                <"next" |
+                  <"#eval" | env, subst, next_id, expr2,
+                    <"#k_record" | env, name2, rest2, rev2> :: rest>>
+            | _ -> <"done" | <"err" | <"invalid_record_fields" |>>>)
+       | <"#k_field" | name> ->
+           (match typing_subst_apply subst ty with
+            | <"record" | fields> ->
+                (match typing_field_lookup name fields with
+                 | <"some" | field_ty> ->
+                     <"next" | <"#return" | field_ty, subst, next_id, rest>>
+                 | _ -> <"done" | <"err" | <"missing_field" | name>>>)
+            | <"open_record" | fields, tail> ->
+                (match typing_field_lookup name fields with
+                 | <"some" | field_ty> ->
+                     <"next" | <"#return" | field_ty, subst, next_id, rest>>
+                 | _ ->
+                     (match tail with
+                      | <"var" | row_id> ->
+                          let field_ty = ty_var next_id in
+                          let row2 = ty_var (next_id + 1) in
+                          let s2 = <row_id, ty_open_record [ <name, field_ty> ] row2> :: subst in
+                          <"next" | <"#return" | field_ty, s2, next_id + 2, rest>>
+                      | _ -> <"done" | <"err" | <"missing_field" | name>>>))
+            | <"var" | id> ->
+                let field_ty = ty_var next_id in
+                let row = ty_var (next_id + 1) in
+                let s2 = <id, ty_open_record [ <name, field_ty> ] row> :: subst in
+                <"next" | <"#return" | field_ty, s2, next_id + 2, rest>>
+            | other -> <"done" | <"err" | <"not_a_record" | other, name>>>)
+       | <"#k_ann" | expected> ->
+           (match typing_unify_with_id ty expected subst next_id with
+            | <"ok" | s2, n2> -> <"next" | <"#return" | expected, s2, n2, rest>>
+            | <"err" | err> -> <"done" | <"err" | err>>)
+       | <"#k_binop_left" | env, op, right> ->
+           <"next" |
+             <"#eval" | env, subst, next_id, right,
+               <"#k_binop_right" | op, ty> :: rest>>
+       | <"#k_binop_right" | op, left_ty> ->
+           (match typing_check_binop op left_ty ty subst next_id with
+            | <"iok" | ty2, s2, n2> ->
+                <"next" | <"#return" | ty2, s2, n2, rest>>
+            | <"ierr" | err> -> <"done" | <"err" | err>>
+            | _ -> <"done" | <"err" | <"invalid_inference_state" |>>>)
+       | <"#k_stem" |> ->
+           -- Tree constructors accept any child type: the result is a raw
+           -- tree, while the child expression has still been checked.
+           <"next" | <"#return" | ty_tree, subst, next_id, rest>>
+       | <"#k_fork_left" | env, right> ->
+           <"next" |
+             <"#eval" | env, subst, next_id, right, <"#k_fork_right" |> :: rest>>
+       | <"#k_fork_right" |> ->
+           <"next" | <"#return" | ty_tree, subst, next_id, rest>>
+       | _ -> <"done" | <"err" | <"invalid_continuation" | frame>>>)
+  | _ -> <"done" | <"err" | <"invalid_continuation" |>>>
+
+
+spec typing_check_binop
+  "Binary operator typing is total and pure."
+  status implemented
+  caps []
+  accept "nat addition" =
+    match typing_check_binop "+" ty_nat ty_nat [] 0 with
+    | <"iok" | ty, _, _> -> ty == ty_nat
+    | _ -> false

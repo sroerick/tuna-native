@@ -1,0 +1,446 @@
+#!/bin/bash
+set -euo pipefail
+root=$(dirname "$(dirname "$(readlink -f "$0")")")
+vm=$root/bin/tcvm
+
+pack() {
+  local name=$1 src=$2 dst=$3
+  shift 3
+  local args=() dep
+  while read -r dep _; do
+    [[ -f $root/libraries/$dep ]] || exit 1
+    args+=(--dep "$root/libraries/$dep")
+  done < "$root/libraries/bundles.order"
+  for dep in "$@"; do args+=(--dep "$dep"); done
+  local fuel=()
+  if [[ -n ${TCVM_SELFHOST_FUEL:-} ]]; then
+    fuel+=("TCVM_SELFHOST_FUEL=$TCVM_SELFHOST_FUEL")
+  fi
+  env -i "${fuel[@]}" "$vm" pack --no-stdlib --toolchain "$root/seed" "${args[@]}" "$name" 0.1.0 "$src" "$dst"
+}
+
+ensure_cached_dep() {
+  local pkg_name=$1 tpack_name=$2 src=$3
+  shift 3
+  local cache_dir=$root/bin/.cache
+  local cached=$cache_dir/$tpack_name
+  local need_build=0
+  if [[ ! -f $cached || $src -nt $cached || $vm -nt $cached || $root/libraries/bundles.order -nt $cached ]]; then
+    need_build=1
+  else
+    local dep
+    for dep in "$@"; do
+      if [[ $dep -nt $cached ]]; then
+        need_build=1
+        break
+      fi
+    done
+  fi
+  if (( need_build )); then
+    if mkdir -p "$cache_dir" 2>/dev/null && [[ -w $cache_dir ]]; then
+      local tmp_out="$cache_dir/.${tpack_name}.$$"
+      TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} pack "$pkg_name" "$src" "$tmp_out" "$@" >/dev/null
+      mv -f "$tmp_out" "$cached"
+      printf '%s\n' "$cached"
+    else
+      local tmp_dir
+      tmp_dir=$(mktemp -d)
+      TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} pack "$pkg_name" "$src" "$tmp_dir/$tpack_name" "$@" >/dev/null
+      printf '%s\n' "$tmp_dir/$tpack_name"
+    fi
+  else
+    printf '%s\n' "$cached"
+  fi
+}
+
+ensure_tool() {
+  local tool_name=$1 src=$2
+  shift 2
+  local cache_dir=$root/bin/.cache
+  local cached=$cache_dir/$tool_name
+  local need_build=0
+  if [[ ! -x $cached || $src -nt $cached || $vm -nt $cached || $root/libraries/bundles.order -nt $cached ]]; then
+    need_build=1
+  else
+    local dep
+    for dep in "$@"; do
+      if [[ $dep -nt $cached ]]; then
+        need_build=1
+        break
+      fi
+    done
+  fi
+  if (( need_build )); then
+    if mkdir -p "$cache_dir" 2>/dev/null && [[ -w $cache_dir ]]; then
+      local tmp_out="$cache_dir/.${tool_name}.$$"
+      TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} "$root/bin/tuna" build "$src" "$tmp_out" "$@" >/dev/null
+      mv -f "$tmp_out" "$cached"
+      printf '%s\n' "$cached"
+    else
+      local tmp_dir
+      tmp_dir=$(mktemp -d)
+      TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} "$root/bin/tuna" build "$src" "$tmp_dir/$tool_name" "$@" >/dev/null
+      printf '%s\n' "$tmp_dir/$tool_name"
+    fi
+  else
+    printf '%s\n' "$cached"
+  fi
+}
+
+run_tool_with_payload() {
+  local tool=$1 payload_file=$2
+  local size
+  size=$(wc -c < "$payload_file")
+  if (( $(tr -d '\0' < "$payload_file" | wc -c) != size )); then
+    return 65
+  fi
+  if (( size < 98304 )); then
+    local content
+    IFS= read -r -d '' content < "$payload_file" || true
+    env -i "$tool" "$content"
+  else
+    local ctmp
+    ctmp=$(mktemp -d)
+    split -b 98304 -d -a 4 "$payload_file" "$ctmp/c_"
+    local env_args=() allow="" i=0 f chunk
+    for f in "$ctmp"/c_*; do
+      IFS= read -r -d '' chunk < "$f" || true
+      env_args+=("TUNA_C_${i}=${chunk}")
+      if [[ -n $allow ]]; then allow+=","; fi
+      allow+="TUNA_C_${i}"
+      i=$((i + 1))
+    done
+    rm -rf "$ctmp"
+    env -i "${env_args[@]}" "$tool" --caps host --env-allow "$allow" "@chunks:${i}"
+  fi
+}
+
+build_manifest_bundle() {
+  local manifest=$1 out_file=$2
+  local base_dir
+  base_dir=$(dirname "$manifest")
+  printf '@bundle\n' > "$out_file"
+  local name ver src deps full_src size
+  while read -r name ver src deps || [[ -n ${name:-} ]]; do
+    [[ -z ${name:-} || $name == \#* ]] && continue
+    if [[ $src == /* ]]; then
+      full_src=$src
+    else
+      full_src=$base_dir/$src
+    fi
+    if [[ ! -f $full_src ]]; then
+      printf '%s: manifest source not found: %s\n' "$manifest" "$full_src" >&2
+      return 2
+    fi
+    size=$(wc -c < "$full_src")
+    printf '%s\t%s\n' "$name" "$size" >> "$out_file"
+    cat "$full_src" >> "$out_file"
+    printf '\n' >> "$out_file"
+  done < "$manifest"
+}
+
+build_dir_bundle() {
+  local dir=$1 out_file=$2
+  if [[ -f $dir/tuna.manifest ]]; then
+    build_manifest_bundle "$dir/tuna.manifest" "$out_file"
+    return $?
+  fi
+  local found=0 f rel pkg size
+  printf '@bundle\n' > "$out_file"
+  while IFS= read -r f; do
+    [[ -n $f ]] || continue
+    found=1
+    rel=$(basename "$f" .tuna)
+    pkg="pkg/$rel"
+    size=$(wc -c < "$f")
+    printf '%s\t%s\n' "$pkg" "$size" >> "$out_file"
+    cat "$f" >> "$out_file"
+    printf '\n' >> "$out_file"
+  done < <(find "$dir/packages" -maxdepth 2 -name '*.tuna' 2>/dev/null | sort)
+  if (( ! found )); then
+    printf '%s: no tuna.manifest or packages/*/*.tuna found\n' "$dir" >&2
+    return 2
+  fi
+}
+
+case ${1:-} in
+  pack) shift; pack "$@" ;;
+  verify) shift; exec env -i "$vm" verify "$@" ;;
+  prove)
+    shift
+    if [[ $# -ne 1 || ! -f $1 ]]; then
+      echo 'Usage: tuna prove FILE.tpf' >&2
+      exit 2
+    fi
+    src=$1
+    tool=$(ensure_tool tuna-prove "$root/packages/core_prove_cli/prove.tuna")
+    set +e
+    result=$(run_tool_with_payload "$tool" "$src")
+    rc=$?
+    set -e
+    if (( rc == 65 )); then
+      printf '%s: proof file contains a NUL byte\n' "$src" >&2
+      exit 2
+    elif (( rc != 0 )); then
+      printf 'prove FAILED (%s): native prover exited with %d\n' "$src" "$rc" >&2
+      exit 1
+    fi
+    case $result in
+      ok$'\n'*)
+        body=${result#*$'\n'}
+        count=${body%%$'\n'*}
+        rest=${body#*$'\n'}
+        if [[ $body != *$'\n'* ]]; then rest=""; fi
+        while IFS= read -r thm; do
+          [[ -n $thm ]] && printf '  QED  %s\n' "$thm"
+        done <<< "$rest"
+        printf 'proved %s theorem(s) in %s\n' "$count" "$src"
+        ;;
+      error$'\n'*)
+        body=${result#*$'\n'}
+        who=${body%%$'\n'*}
+        msg=${body#*$'\n'}
+        printf 'prove FAILED (%s): %s\n' "$who" "$msg" >&2
+        exit 1
+        ;;
+      *)
+        printf 'prove FAILED (%s): invalid native prover response\n' "$src" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  check)
+    shift
+    if [[ $# -ne 1 ]]; then
+      echo 'Usage: tuna check FILE.tuna | tuna.manifest | DIR' >&2
+      exit 2
+    fi
+    target=$1
+    payload_tmp=""
+    cleanup_check() { if [[ -n ${payload_tmp:-} ]]; then rm -rf "$payload_tmp"; fi; }
+    trap cleanup_check EXIT
+    if [[ -d $target ]]; then
+      payload_tmp=$(mktemp -d)
+      payload_file="$payload_tmp/bundle"
+      build_dir_bundle "$target" "$payload_file"
+    elif [[ -f $target && $(basename "$target") == *manifest* ]]; then
+      payload_tmp=$(mktemp -d)
+      payload_file="$payload_tmp/bundle"
+      build_manifest_bundle "$target" "$payload_file"
+    elif [[ -f $target ]]; then
+      payload_file=$target
+    else
+      printf '%s: not found\n' "$target" >&2
+      exit 2
+    fi
+    parse_dep=$(ensure_cached_dep core/source_check_parse core_source_check_parse.tpack "$root/packages/core_source_check/parse.tuna")
+    sigs_dep=$(ensure_cached_dep core/source_check_sigs core_source_check_sigs.tpack "$root/packages/core_source_check/sigs.tuna")
+    tool=$(ensure_tool tuna-check "$root/packages/core_source_check/check.tuna" "$parse_dep" "$sigs_dep")
+    set +e
+    result=$(run_tool_with_payload "$tool" "$payload_file")
+    rc=$?
+    set -e
+    if (( rc == 65 )); then
+      printf '%s: source contains a NUL byte\n' "$target" >&2
+      exit 2
+    elif (( rc != 0 )); then
+      printf '%s: native checker exited with %d\n' "$target" "$rc" >&2
+      exit 1
+    fi
+    case $result in
+      ok) printf '%s: ok\n' "$target" ;;
+      ok$'\n'*) printf '%s\n' "${result#*$'\n'}" ;;
+      error$'\n'*) printf '%s: %s\n' "$target" "${result#*$'\n'}" >&2; exit 1 ;;
+      *) printf '%s: invalid native checker response\n' "$target" >&2; exit 1 ;;
+    esac
+    ;;
+  inspect)
+    shift
+    if [[ $# -ne 1 || ! -f $1 ]]; then
+      echo 'Usage: tuna inspect FILE.tpack' >&2
+      exit 2
+    fi
+    src=$1
+    tool=$(ensure_tool tuna-inspect "$root/packages/core_intensional/inspect.tuna")
+    b64_tmp=$(mktemp -d)
+    cleanup_inspect() { rm -rf "$b64_tmp"; }
+    trap cleanup_inspect EXIT
+    base64 -w0 "$src" > "$b64_tmp/payload.b64"
+    set +e
+    result=$(run_tool_with_payload "$tool" "$b64_tmp/payload.b64")
+    rc=$?
+    set -e
+    if (( rc != 0 )); then
+      printf '%s: native inspector exited with %d\n' "$src" "$rc" >&2
+      exit 1
+    fi
+    case $result in
+      ok$'\n'*) printf '%s\n' "${result#*$'\n'}" ;;
+      error$'\n'*) printf '%s: %s\n' "$src" "${result#*$'\n'}" >&2; exit 1 ;;
+      *) printf '%s: invalid native inspector response\n' "$src" >&2; exit 1 ;;
+    esac
+    ;;
+  perf)
+    shift
+    strict=0
+    show_bigo=0
+    memory=0
+    while [[ ${1:-} == --* ]]; do
+      case $1 in
+        --strict) strict=1; shift ;;
+        --big-o) show_bigo=1; shift ;;
+        --memory) memory=1; shift ;;
+        *) echo 'Usage: tuna perf [--strict] [--big-o] [--memory] FILE.tuna | FILE.tpack | tuna.manifest | DIR' >&2; exit 2 ;;
+      esac
+    done
+    if [[ $# -ne 1 ]]; then
+      echo 'Usage: tuna perf [--strict] [--big-o] [--memory] FILE.tuna | FILE.tpack | tuna.manifest | DIR' >&2
+      exit 2
+    fi
+    target=$1
+    if (( memory )); then
+      if [[ $target == *.tpack && -f $target ]]; then
+        echo 'tuna perf --memory requires source. Use a .tuna file, manifest or package directory.' >&2
+        exit 2
+      fi
+      parse_dep=$(ensure_cached_dep core/source_check_parse core_source_check_parse.tpack "$root/packages/core_source_check/parse.tuna")
+      memory_tool=$(ensure_tool tuna-memory "$root/packages/core_perf/memory.tuna" "$parse_dep")
+    fi
+    if (( !memory || show_bigo )); then
+      tool=$(ensure_tool tuna-perf "$root/packages/core_perf/perf.tuna")
+    fi
+    perf_tmp=$(mktemp -d)
+    cleanup_perf() { rm -rf "$perf_tmp"; }
+    trap cleanup_perf EXIT
+    had_high=0
+    memory_high=0
+    run_perf_payload() {
+      local pfile=$1 label=$2 analyzer=${3:-${tool:-}}
+      local res rrc
+      set +e
+      res=$(run_tool_with_payload "$analyzer" "$pfile")
+      rrc=$?
+      set -e
+      if (( rrc == 65 )); then
+        printf '%s: input contains a NUL byte\n' "$label" >&2
+        exit 2
+      elif (( rrc != 0 )); then
+        printf '%s: native perf analyzer exited with %d\n' "$label" "$rrc" >&2
+        exit 1
+      fi
+      case $res in
+        ok$'\n'*) printf '%s\n' "${res#*$'\n'}" ;;
+        high$'\n'*)
+          had_high=1
+          if [[ $analyzer == "${memory_tool:-}" ]]; then memory_high=1; fi
+          printf '%s\n' "${res#*$'\n'}" ;;
+        error$'\n'*) printf '%s: %s\n' "$label" "${res#*$'\n'}" >&2; exit 1 ;;
+        *) printf '%s: invalid native perf response\n' "$label" >&2; exit 1 ;;
+      esac
+    }
+    run_perf_file() {
+      local srcf=$1
+      if (( memory )); then
+        printf 'memory source=%s (static sites)\n' "$srcf"
+        run_perf_payload "$srcf" "$srcf" "$memory_tool"
+        if (( !show_bigo )); then return 0; fi
+      fi
+      if (( show_bigo )); then
+        printf '@file_bigo:%s\n' "$srcf" > "$perf_tmp/src.payload"
+      else
+        printf '@file:%s\n' "$srcf" > "$perf_tmp/src.payload"
+      fi
+      cat "$srcf" >> "$perf_tmp/src.payload"
+      run_perf_payload "$perf_tmp/src.payload" "$srcf"
+    }
+    if [[ -f $target && $target == *.tpack ]]; then
+      printf '@tpack\n' > "$perf_tmp/tpack.payload"
+      base64 -w0 "$target" >> "$perf_tmp/tpack.payload"
+      run_perf_payload "$perf_tmp/tpack.payload" "$target"
+    elif [[ -d $target ]]; then
+      found_src=0
+      if [[ -f $target/tuna.manifest ]]; then
+        base_dir=$target
+        while read -r _name _ver src _deps || [[ -n ${_name:-} ]]; do
+          [[ -z ${_name:-} || $_name == \#* ]] && continue
+          [[ $src == /* ]] && full_src=$src || full_src=$base_dir/$src
+          [[ -f $full_src ]] || { printf '%s: source not found: %s\n' "$target" "$full_src" >&2; exit 2; }
+          found_src=1
+          run_perf_file "$full_src"
+        done < "$target/tuna.manifest"
+      else
+        while IFS= read -r f; do
+          [[ -n $f ]] || continue
+          found_src=1
+          run_perf_file "$f"
+        done < <(find "$target/packages" -maxdepth 2 -name '*.tuna' 2>/dev/null | sort)
+      fi
+      if (( ! found_src )); then
+        printf '%s: no tuna.manifest or packages/*/*.tuna found\n' "$target" >&2
+        exit 2
+      fi
+      if (( !memory )) && [[ -d $target/bundles ]]; then
+        while IFS= read -r tp; do
+          [[ -n $tp ]] || continue
+          printf '@tpack\n' > "$perf_tmp/tpack.payload"
+          base64 -w0 "$tp" >> "$perf_tmp/tpack.payload"
+          run_perf_payload "$perf_tmp/tpack.payload" "$tp"
+        done < <(find "$target/bundles" -maxdepth 1 -name '*.tpack' 2>/dev/null | sort)
+      fi
+    elif [[ -f $target && $(basename "$target") == *manifest* ]]; then
+      base_dir=$(dirname "$target")
+      while read -r _name _ver src _deps || [[ -n ${_name:-} ]]; do
+        [[ -z ${_name:-} || $_name == \#* ]] && continue
+        [[ $src == /* ]] && full_src=$src || full_src=$base_dir/$src
+        [[ -f $full_src ]] || { printf '%s: source not found: %s\n' "$target" "$full_src" >&2; exit 2; }
+        run_perf_file "$full_src"
+      done < "$target"
+    elif [[ -f $target ]]; then
+      run_perf_file "$target"
+    else
+      printf '%s: not found\n' "$target" >&2
+      exit 2
+    fi
+    if (( memory )); then
+      echo 'candidate = potential AOT slice comparison, slice = other slices, growth = recursive prefix copies'
+      if (( memory_high )); then
+        echo 'Review COPY-GROWTH functions with representative inputs. Try collecting chunks and joining once.'
+      fi
+    fi
+    if (( strict && had_high )); then
+      exit 1
+    fi
+    ;;
+  build)
+    shift
+    aot=0
+    if [[ ${1:-} == --aot ]]; then
+      aot=1
+      shift
+    fi
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    src=$1 out=$2
+    shift 2
+    pack app/main "$src" "$tmp/app.tpack" "$@" > "$tmp/app.manifest"
+    if (( aot )); then
+      blen=$(wc -c < "$tmp/app.tpack")
+      mlen=$(wc -c < "$tmp/app.manifest")
+      printf 'AOT2' > "$tmp/app.aot2"
+      printf "$(printf '\\%03o\\%03o\\%03o\\%03o' $((blen & 255)) $(((blen >> 8) & 255)) $(((blen >> 16) & 255)) $(((blen >> 24) & 255)))" >> "$tmp/app.aot2"
+      printf "$(printf '\\%03o\\%03o\\%03o\\%03o' $((mlen & 255)) $(((mlen >> 8) & 255)) $(((mlen >> 16) & 255)) $(((mlen >> 24) & 255)))" >> "$tmp/app.aot2"
+      cat "$tmp/app.tpack" "$tmp/app.manifest" "$src" >> "$tmp/app.aot2"
+      env -i "$vm" build "$root/native/core_aot_x64.tpack" "$tmp/app.aot2" main "$tmp/program"
+    else
+      env -i "$vm" build "$root/native/core_tcvm_rim_x64.tpack" "$tmp/app.tpack" main "$tmp/program"
+    fi
+    chmod 755 "$tmp/program"
+    mv -T "$tmp/program" "$out" ;;
+  *) echo 'Usage: tuna pack NAME SOURCE OUTPUT [DEP.tpack ...]
+       tuna verify FILE.tpack
+       tuna prove FILE.tpf
+       tuna check FILE.tuna | tuna.manifest | DIR
+       tuna inspect FILE.tpack
+       tuna perf [--strict] [--big-o] [--memory] FILE.tuna | FILE.tpack | tuna.manifest | DIR
+       tuna build [--aot] SOURCE OUTPUT [DEP.tpack ...]' >&2; exit 2 ;;
+esac

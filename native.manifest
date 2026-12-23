@@ -1,0 +1,14 @@
+# Native zero-OCaml runtime/compiler graph (topological order)
+# Format: <pkg_name> <version> <source_path> <comma_separated_deps_or_->
+core/std            0.1.0 packages/core_std/std.tuna                         -
+core/asm            0.1.0 packages/core_asm/asm.tuna                         core/std
+core/elf            0.1.0 packages/core_elf/elf.tuna                         core/std,core/asm
+core/native_rt      0.1.0 packages/core_native_rt/native_rt.tuna             core/std,core/asm,core/elf
+core/linux_sys      0.1.0 packages/core_linux_sys/linux_sys.tuna             core/std,core/asm,core/elf
+core/tcvm_heap_x64  0.1.0 packages/core_tcvm_heap_x64/tcvm_heap_x64.tuna     core/std,core/asm,core/linux_sys
+core/tcvm_vm_x64    0.1.0 packages/core_tcvm_vm_x64/tcvm_vm_x64.tuna         core/std,core/asm,core/tcvm_heap_x64
+core/tcvm_tpk3_x64  0.1.0 packages/core_tcvm_tpk3_x64/tcvm_tpk3_x64.tuna     core/std,core/asm,core/linux_sys,core/tcvm_heap_x64
+core/tcvm_host_x64  0.1.0 packages/core_tcvm_host_x64/tcvm_host_x64.tuna     core/std,core/asm,core/linux_sys,core/tcvm_heap_x64
+core/tcvm_rim_x64   0.1.0 packages/core_tcvm_rim_x64/tcvm_rim_x64.tuna       core/std,core/asm,core/elf,core/native_rt,core/linux_sys,core/tcvm_heap_x64,core/tcvm_vm_x64,core/tcvm_tpk3_x64,core/tcvm_host_x64
+core/source_check_parse 0.1.0 packages/core_source_check/parse.tuna          core/std
+core/aot_x64        0.2.7 packages/core_aot_x64/aot_x64.tuna                 core/std,core/asm,core/tcvm_heap_x64,core/source_check_parse,core/tcvm_rim_x64

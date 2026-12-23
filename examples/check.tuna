@@ -1,0 +1,10 @@
+import "core/typing" [typing_infer, te_nat, ty_nat]
+import "core/tpf" [verify_tpf]
+
+export def main proof =
+  match typing_infer (te_nat 42) == <"ok" | ty_nat> with
+  | false -> "typing failed"
+  | true ->
+      match verify_tpf proof with
+      | <"ok" | _, _> -> "verified"
+      | _ -> "rejected"

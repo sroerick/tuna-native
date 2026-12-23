@@ -1,0 +1,198 @@
+-- core/utf8: Strict RFC-3629 UTF-8 validation, decoding, and encoding over PackBytes.
+-- Pure Tuna (caps [], zero package dependencies). Cursors and lengths use byte offsets.
+
+export def utf8_sequence_length lead =
+  match lead with
+  | _ when lead >= 0 && lead <= 127 -> 1
+  | _ when lead >= 194 && lead <= 223 -> 2
+  | _ when lead >= 224 && lead <= 239 -> 3
+  | _ when lead >= 240 && lead <= 244 -> 4
+  | _ -> 0
+
+def utf8_is_scalar cp =
+  cp >= 0 && cp <= 1114111 && (cp < 55296 || cp > 57343)
+
+def utf8_min_scalar width =
+  match width with
+  | 2 -> 128
+  | 3 -> 2048
+  | _ -> 65536
+
+def utf8_lead_payload lead width =
+  match width with
+  | 2 -> lead - 192
+  | 3 -> lead - 224
+  | _ -> lead - 240
+
+-- The caller checks that the entire sequence fits before entering this loop.
+def utf8_decode_tail bytes width start payload =
+  let rec go state =
+    match state with
+    | <pos, 0, cp> ->
+        (match cp >= utf8_min_scalar width && utf8_is_scalar cp with
+         | true -> <"ok" | cp, pos>
+         | false -> <"err" | #invalid_utf8>)
+    | <pos, remaining, cp> ->
+        let byte = prim("bytes.at", bytes, pos) in
+        (match byte >= 128 && byte <= 191 with
+         | true -> go (<pos + 1, remaining - 1, cp * 64 + byte - 128>)
+         | false -> <"err" | #invalid_utf8>)
+    | _ -> <"err" | #invalid_utf8>
+  in
+  go (<start, width - 1, payload>)
+
+def utf8_decode_lead bytes pos remaining =
+  let lead = prim("bytes.at", bytes, pos) in
+  let width = utf8_sequence_length lead in
+  match width with
+  | 0 -> <"err" | #invalid_utf8>
+  | 1 -> <"ok" | lead, pos + 1>
+  | _ when width > remaining -> <"err" | #truncated_utf8>
+  | _ -> utf8_decode_tail bytes width (pos + 1)
+           (utf8_lead_payload lead width)
+
+export def utf8_next bytes offset =
+  let n = prim("bytes.len", bytes) in
+  match offset with
+  | _ when offset < 0 || offset > n -> <"err" | #offset_out_of_bounds>
+  | _ when offset == n -> <"end" |>
+  | _ -> utf8_decode_lead bytes offset (n - offset)
+
+export def utf8_validate bytes =
+  let n = prim("bytes.len", bytes) in
+  let rec go pos =
+    match pos >= n with
+    | true -> true
+    | false ->
+        let b0 = prim("bytes.at", bytes, pos) in
+        (match b0 < 128 with
+         | false ->
+             (match utf8_decode_lead bytes pos (n - pos) with
+              | <"ok" | _, next> -> go next
+              | _ -> false)
+         | true ->
+             (match n - pos >= 8
+                && prim("bytes.at", bytes, pos + 1) < 128
+                && prim("bytes.at", bytes, pos + 2) < 128
+                && prim("bytes.at", bytes, pos + 3) < 128
+                && prim("bytes.at", bytes, pos + 4) < 128
+                && prim("bytes.at", bytes, pos + 5) < 128
+                && prim("bytes.at", bytes, pos + 6) < 128
+                && prim("bytes.at", bytes, pos + 7) < 128 with
+              | true -> go (pos + 8)
+              | false ->
+                  (match n - pos >= 4
+                     && prim("bytes.at", bytes, pos + 1) < 128
+                     && prim("bytes.at", bytes, pos + 2) < 128
+                     && prim("bytes.at", bytes, pos + 3) < 128 with
+                   | true -> go (pos + 4)
+                   | false -> go (pos + 1))))
+  in
+  go 0
+
+-- Split the byte table into fixed-size literals. Slicing a byte is zero-copy.
+def utf8_octets_0 = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\x3e\x3f"
+def utf8_octets_64 = "\x40\x41\x42\x43\x44\x45\x46\x47\x48\x49\x4a\x4b\x4c\x4d\x4e\x4f\x50\x51\x52\x53\x54\x55\x56\x57\x58\x59\x5a\x5b\x5c\x5d\x5e\x5f\x60\x61\x62\x63\x64\x65\x66\x67\x68\x69\x6a\x6b\x6c\x6d\x6e\x6f\x70\x71\x72\x73\x74\x75\x76\x77\x78\x79\x7a\x7b\x7c\x7d\x7e\x7f"
+def utf8_octets_128 = "\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf"
+def utf8_octets_192 = "\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff"
+
+def utf8_byte n =
+  match n with
+  | _ when n < 64 -> prim("bytes.slice", utf8_octets_0, n, 1)
+  | _ when n < 128 -> prim("bytes.slice", utf8_octets_64, n - 64, 1)
+  | _ when n < 192 -> prim("bytes.slice", utf8_octets_128, n - 128, 1)
+  | _ -> prim("bytes.slice", utf8_octets_192, n - 192, 1)
+
+def utf8_cont cp = utf8_byte (128 + cp % 64)
+
+def utf8_encode_scalar cp =
+  match cp with
+  | _ when cp < 128 -> utf8_byte cp
+  | _ when cp < 2048 ->
+      utf8_byte (192 + cp / 64) ++ utf8_cont cp
+  | _ when cp < 65536 ->
+      utf8_byte (224 + cp / 4096) ++ utf8_cont (cp / 64)
+      ++ utf8_cont cp
+  | _ ->
+      utf8_byte (240 + cp / 262144) ++ utf8_cont (cp / 4096)
+      ++ utf8_cont (cp / 64) ++ utf8_cont cp
+
+export def utf8_encode cp =
+  match utf8_is_scalar cp with
+  | true -> <"ok" | utf8_encode_scalar cp>
+  | false -> <"err" | #invalid_scalar>
+
+spec utf8_sequence_length
+  "Return width of a possible UTF-8 lead byte or zero."
+  status implemented caps []
+  accept "ASCII, legal leads and illegal leads" =
+    utf8_sequence_length 0 == 1 && utf8_sequence_length 194 == 2
+    && utf8_sequence_length 224 == 3 && utf8_sequence_length 244 == 4
+    && utf8_sequence_length 128 == 0 && utf8_sequence_length 192 == 0
+    && utf8_sequence_length 245 == 0 && utf8_sequence_length (-1) == 0
+
+spec utf8_next
+  "Decode one scalar at a byte offset and return the next byte offset."
+  status implemented caps []
+  accept "ASCII, two, three and four-byte scalars" =
+    utf8_next "Aé東🚀" 0 == <"ok" | 65, 1>
+    && utf8_next "Aé東🚀" 1 == <"ok" | 233, 3>
+    && utf8_next "Aé東🚀" 3 == <"ok" | 26481, 6>
+    && utf8_next "Aé東🚀" 6 == <"ok" | 128640, 10>
+  accept "end of input and invalid offsets are distinct" =
+    utf8_next "" 0 == <"end" |>
+    && utf8_next "é" 2 == <"end" |>
+    && utf8_next "é" (-1) == <"err" | #offset_out_of_bounds>
+    && utf8_next "é" 3 == <"err" | #offset_out_of_bounds>
+  accept "truncated sequences" =
+    utf8_next "\xc2" 0 == <"err" | #truncated_utf8>
+    && utf8_next "\xe2\x82" 0 == <"err" | #truncated_utf8>
+    && utf8_next "\xf0\x9f\x9a" 0 == <"err" | #truncated_utf8>
+  accept "continuation bytes and invalid ranges" =
+    utf8_next "é" 1 == <"err" | #invalid_utf8>
+    && utf8_next "\xc2A" 0 == <"err" | #invalid_utf8>
+    && utf8_next "\xe0\x80\x80" 0 == <"err" | #invalid_utf8>
+    && utf8_next "\xed\xa0\x80" 0 == <"err" | #invalid_utf8>
+    && utf8_next "\xf4\x90\x80\x80" 0 == <"err" | #invalid_utf8>
+
+spec utf8_validate
+  "Validate a complete byte string as strict UTF-8."
+  status implemented caps []
+  accept "accepts empty input, NUL, ASCII and multibyte sequences" =
+    utf8_validate "" && utf8_validate "\x00Hello, café 東京 🚀"
+  accept "checks all input and rejects overlong forms" =
+    not (utf8_validate "ok\xc0\x80")
+    && not (utf8_validate "ok\xf0\x80\x80\x80")
+    && not (utf8_validate "ok\xe2\x82")
+    && not (utf8_validate "ok\xff")
+  accept "batched ASCII scan handles boundaries and interior errors" =
+    utf8_validate "abcdefghijklmnopqrst"
+    && utf8_validate "abcdefgéhijklmnop"
+    && utf8_validate "abc🚀defghijkl"
+    && not (utf8_validate "a\xffbcdefgh")
+    && not (utf8_validate "ab\xffcdefgh")
+    && not (utf8_validate "abc\xffdefgh")
+    && not (utf8_validate "abcd\xffefgh")
+    && not (utf8_validate "abcde\xfffgh")
+    && not (utf8_validate "abcdef\xffgh")
+    && not (utf8_validate "abcdefg\xffh")
+    && not (utf8_validate "abcd\xc0\x80efgh")
+
+spec utf8_encode
+  "Encode a Unicode scalar value as one to four bytes."
+  status implemented caps []
+  accept "exact byte forms at width and scalar boundaries" =
+    utf8_encode 0 == <"ok" | "\x00">
+    && utf8_encode 127 == <"ok" | "\x7f">
+    && utf8_encode 128 == <"ok" | "\xc2\x80">
+    && utf8_encode 2047 == <"ok" | "\xdf\xbf">
+    && utf8_encode 2048 == <"ok" | "\xe0\xa0\x80">
+    && utf8_encode 55295 == <"ok" | "\xed\x9f\xbf">
+    && utf8_encode 57344 == <"ok" | "\xee\x80\x80">
+    && utf8_encode 65536 == <"ok" | "\xf0\x90\x80\x80">
+    && utf8_encode 1114111 == <"ok" | "\xf4\x8f\xbf\xbf">
+  accept "rejects surrogates and out-of-range values" =
+    utf8_encode (-1) == <"err" | #invalid_scalar>
+    && utf8_encode 55296 == <"err" | #invalid_scalar>
+    && utf8_encode 57343 == <"err" | #invalid_scalar>
+    && utf8_encode 1114112 == <"err" | #invalid_scalar>

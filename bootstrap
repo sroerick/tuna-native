@@ -1,0 +1,22 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+export PATH=/usr/bin:/bin
+sha256sum -c SEED.sha256
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+bash compiler.sh seed/tcvm seed "$tmp/tools"
+bash graph.sh seed/tcvm "$tmp/tools" "$tmp/native" native.manifest
+rim=$tmp/native/core_tcvm_rim_x64.tpack
+env -i seed/tcvm selfhost "$rim" "$tmp/first"
+env -i "$tmp/first" selfhost "$rim" "$tmp/second"
+cmp seed/tcvm "$tmp/first"
+cmp "$tmp/first" "$tmp/second"
+bash compiler.sh "$tmp/second" "$tmp/tools" "$tmp/rebuilt"
+bash graph.sh "$tmp/second" "$tmp/rebuilt" "$tmp/libraries" libraries.manifest
+bash order.sh "$tmp/second" "$tmp/libraries" > "$tmp/libraries/bundles.order"
+mkdir -p native libraries bin
+cp "$tmp/second" bin/tcvm
+cp "$tmp/native/"*.tpack native/
+cp "$tmp/libraries/"* libraries/
+./test

@@ -1,0 +1,121 @@
+-- core/typing: first-class types and optional Hindley-Milner inference.
+--
+-- This is the user-facing package. It re-exports:
+--   core/typing_kernel  type representations, substitution, unification,
+--                       schemes, environments, and pretty-printing
+--   core/typing_infer   expression AST and Hindley-Milner inference
+--
+-- Typing is an optional library, not a mandatory compiler gate. Untyped
+-- Tuna programs are unchanged.
+
+import "core/typing_kernel" [
+  ty_bool as k_ty_bool,
+  ty_nat as k_ty_nat,
+  ty_string as k_ty_string,
+  ty_tree as k_ty_tree,
+  ty_unit as k_ty_unit,
+  ty_var as k_ty_var,
+  ty_list as k_ty_list,
+  ty_fun as k_ty_fun,
+  ty_record as k_ty_record,
+  typing_subst_apply as k_typing_subst_apply,
+  typing_unify as k_typing_unify,
+  typing_free_vars as k_typing_free_vars,
+  typing_generalize as k_typing_generalize,
+  typing_instantiate as k_typing_instantiate,
+  typing_env_empty as k_typing_env_empty,
+  typing_env_extend as k_typing_env_extend,
+  typing_env_lookup as k_typing_env_lookup,
+  typing_type_eq as k_typing_type_eq,
+  typing_pretty_type as k_typing_pretty_type,
+  typing_pretty_error as k_typing_pretty_error,
+  typing_field_lookup as k_typing_field_lookup,
+  typing_fields_unique as k_typing_fields_unique
+]
+import "core/typing_infer" [
+  te_bool as i_te_bool,
+  te_nat as i_te_nat,
+  te_string as i_te_string,
+  te_tree as i_te_tree,
+  te_unit as i_te_unit,
+  te_var as i_te_var,
+  te_lam as i_te_lam,
+  te_app as i_te_app,
+  te_let as i_te_let,
+  te_let_rec as i_te_let_rec,
+  te_if as i_te_if,
+  te_list as i_te_list,
+  te_record as i_te_record,
+  te_field as i_te_field,
+  te_ann as i_te_ann,
+  te_binop as i_te_binop,
+  te_leaf as i_te_leaf,
+  te_stem as i_te_stem,
+  te_fork as i_te_fork,
+  typing_infer_with as i_typing_infer_with,
+  typing_infer as i_typing_infer,
+  typing_check_with as i_typing_check_with,
+  typing_check as i_typing_check
+]
+
+-- Kernel API.
+export def ty_bool = k_ty_bool
+export def ty_nat = k_ty_nat
+export def ty_string = k_ty_string
+export def ty_tree = k_ty_tree
+export def ty_unit = k_ty_unit
+export def ty_var id = k_ty_var id
+export def ty_list elem = k_ty_list elem
+export def ty_fun dom cod = k_ty_fun dom cod
+export def ty_record fields = k_ty_record fields
+export def typing_subst_apply subst ty = k_typing_subst_apply subst ty
+export def typing_unify a b subst = k_typing_unify a b subst
+export def typing_free_vars ty = k_typing_free_vars ty
+export def typing_generalize env subst ty = k_typing_generalize env subst ty
+export def typing_instantiate scheme next_id = k_typing_instantiate scheme next_id
+export def typing_env_empty = k_typing_env_empty
+export def typing_env_extend name scheme env = k_typing_env_extend name scheme env
+export def typing_env_lookup name env = k_typing_env_lookup name env
+export def typing_type_eq a b = k_typing_type_eq a b
+export def typing_pretty_type ty = k_typing_pretty_type ty
+export def typing_pretty_error err = k_typing_pretty_error err
+export def typing_field_lookup name fields = k_typing_field_lookup name fields
+export def typing_fields_unique fields = k_typing_fields_unique fields
+
+-- Inference API.
+export def te_bool b = i_te_bool b
+export def te_nat n = i_te_nat n
+export def te_string s = i_te_string s
+export def te_tree t = i_te_tree t
+export def te_unit = i_te_unit
+export def te_var name = i_te_var name
+export def te_lam param body = i_te_lam param body
+export def te_app fn_expr arg = i_te_app fn_expr arg
+export def te_let name value body = i_te_let name value body
+export def te_let_rec name param body rest = i_te_let_rec name param body rest
+export def te_if cond then_expr else_expr = i_te_if cond then_expr else_expr
+export def te_list exprs = i_te_list exprs
+export def te_record fields = i_te_record fields
+export def te_field record name = i_te_field record name
+export def te_ann expr ty = i_te_ann expr ty
+export def te_binop op left right = i_te_binop op left right
+export def te_leaf = i_te_leaf
+export def te_stem child = i_te_stem child
+export def te_fork left right = i_te_fork left right
+export def typing_infer_with env expr = i_typing_infer_with env expr
+export def typing_infer expr = i_typing_infer expr
+export def typing_check_with env expr expected = i_typing_check_with env expr expected
+export def typing_check expr expected = i_typing_check expr expected
+
+spec typing_api
+  "core/typing re-exports the kernel and inference APIs."
+  status implemented
+  caps []
+  accept "inference and type constructors are available" =
+    typing_infer (te_app (te_lam "x" (te_var "x")) (te_nat 42))
+    == <"ok" | ty_nat>
+  accept "unification and pretty printing are available" =
+    typing_pretty_type (ty_fun ty_nat (ty_list ty_string))
+    == "Nat -> List(String)"
+  accept "tree constructors are available" =
+    typing_infer (te_fork te_leaf (te_stem te_leaf)) == <"ok" | ty_tree>

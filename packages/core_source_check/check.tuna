@@ -1,0 +1,467 @@
+-- Native source frontend for the Tuna typing library (single-file & multi-package).
+import "core/std" [
+  list_len, list_rev, list_map, list_any, kv_get, kv_set,
+  int_to_bytes, bytes_starts_with, bytes_slice_from, bytes_to_int, bytes_find
+]
+import "core/typing" [
+  ty_bool, ty_nat, ty_string, ty_tree, ty_var, ty_list, ty_fun, ty_record,
+  te_bool, te_nat, te_string, te_var, te_lam, te_app, te_let, te_let_rec,
+  te_if, te_list, te_record, te_field, te_ann, te_binop,
+  te_leaf, te_stem, te_fork,
+  typing_env_extend, typing_generalize, typing_infer_with,
+  typing_pretty_type, typing_pretty_error
+]
+import "core/source_check_parse" [parse_source_items]
+import "core/source_check_sigs" [core_pkg_sigs, prim_sig, checker_internal_env]
+
+def ok_r v = <"ok" | v>
+def err_r m = <"err" | m>
+
+def rec lambda_params params body =
+  match params with
+  | [] -> body
+  | name :: rest -> te_lam name (lambda_params rest body)
+
+def rec apply_args fn_expr args =
+  match args with
+  | [] -> fn_expr
+  | a :: rest -> apply_args (te_app fn_expr a) rest
+
+def rec lower_expr_list lower items =
+  match items with
+  | [] -> ok_r []
+  | h :: t ->
+      let? lh = lower h in
+      let? lt = lower_expr_list lower t in
+      ok_r (lh :: lt)
+
+def rec lower_field_list lower fields =
+  match fields with
+  | [] -> ok_r []
+  | <k, v> :: rest ->
+      let? lv = lower v in
+      let? lr = lower_field_list lower rest in
+      ok_r (<k, lv> :: lr)
+  | _ -> err_r "invalid record field"
+
+def rec fold_rose_args args =
+  match args with
+  | [] -> te_leaf
+  | h :: t -> te_fork h (fold_rose_args t)
+
+def prim_ret_expr ret_ty =
+  match ret_ty with
+  | <"nat" |> -> te_nat 0
+  | <"string" |> -> te_string ""
+  | <"bool" |> -> te_bool true
+  | <"tree" |> -> te_leaf
+  | <"list" | <"string" |>> -> te_list [te_string ""]
+  | _ -> te_leaf
+
+def rec wrap_checked_args args body =
+  match args with
+  | [] -> body
+  | a :: rest -> te_app (te_lam "$pa" (wrap_checked_args rest body)) a
+
+def lower_prim lower name args =
+  match prim_sig name with
+  | <"some" | arity, helper, ret_ty> ->
+      let? largs = lower_expr_list lower args in
+      let n = list_len largs in
+      (match arity == 0 && n == 0 with
+       | true -> ok_r (te_app (te_var helper) te_leaf)
+       | false ->
+           (match arity == 0 && n == 1 with
+            | true -> ok_r (apply_args (te_var helper) largs)
+            | false ->
+                (match n == arity with
+                 | true -> ok_r (apply_args (te_var helper) largs)
+                 | false ->
+                     (match n == 1 && arity > 1 with
+                      | true -> ok_r (wrap_checked_args largs (prim_ret_expr ret_ty))
+                      | false -> err_r ("wrong arity for primitive " ++ name)))))
+  | _ -> err_r ("unsupported primitive " ++ name)
+
+def seq_check check_expr cont = te_app (te_lam "$_" cont) check_expr
+
+def rec lower_pat pat val_expr cont =
+  match pat with
+  | <"p_wild" |> -> cont
+  | <"p_var" | name> -> te_app (te_lam name cont) val_expr
+  | <"p_bool" | _> -> seq_check (te_ann val_expr ty_bool) cont
+  | <"p_num" | _> -> seq_check (te_ann val_expr ty_nat) cont
+  | <"p_str" | _> -> seq_check (te_ann val_expr ty_string) cont
+  | <"p_kw" | _> -> seq_check (te_ann val_expr ty_string) cont
+  | <"p_leaf" |> -> seq_check (te_ann val_expr ty_tree) cont
+  | <"p_stem" | child> ->
+      seq_check (te_ann val_expr ty_tree)
+        (lower_pat child (te_app (te_var "__tree_any") val_expr) cont)
+  | <"p_fork" | a, b> ->
+      seq_check (te_ann val_expr ty_tree)
+        (lower_pat a (te_app (te_var "__tree_any") val_expr)
+          (lower_pat b (te_app (te_var "__tree_any") val_expr) cont))
+  | <"p_rose" | _, pats> ->
+      let rec go ps inner =
+        match ps with
+        | [] -> inner
+        | p :: rest ->
+            lower_pat p (te_app (te_var "__tree_any") val_expr) (go rest inner)
+      in
+      seq_check (te_ann val_expr ty_tree) (go pats cont)
+  | <"p_list" | []> -> seq_check (te_binop "==" val_expr (te_list [])) cont
+  | <"p_list" | p :: rest> ->
+      let h = te_app (te_var "__list_head") val_expr in
+      let t = te_app (te_var "__list_tail") val_expr in
+      te_app (te_lam "$lh" (te_app (te_lam "$lt"
+        (lower_pat p (te_var "$lh") (lower_pat (<"p_list" | rest>) (te_var "$lt") cont))) t)) h
+  | <"p_cons" | ph, pt> ->
+      let h = te_app (te_var "__list_head") val_expr in
+      let t = te_app (te_var "__list_tail") val_expr in
+      te_app (te_lam "$lh" (te_app (te_lam "$lt"
+        (lower_pat ph (te_var "$lh") (lower_pat pt (te_var "$lt") cont))) t)) h
+  | _ -> cont
+
+def lower_match_arms lower sc_var arms =
+  let lower_one arm =
+    match arm with
+    | <"arm" | pat, guard_opt, body> ->
+        let? lb = lower body in
+        let guarded =
+          match guard_opt with
+          | <> -> ok_r lb
+          | <g> ->
+              let? lg = lower g in
+              ok_r (seq_check (te_ann lg ty_bool) lb)
+          | _ -> ok_r lb
+        in
+        let? gb = guarded in
+        ok_r (lower_pat pat sc_var gb)
+    | _ -> err_r "invalid match arm"
+  in
+  let rec combine xs =
+    match xs with
+    | [single] -> ok_r single
+    | first :: rest ->
+        let? tail = combine rest in
+        ok_r (te_if (te_bool true) first tail)
+    | [] -> err_r "empty match"
+  in
+  let rec map_arms xs acc =
+    match xs with
+    | [] -> combine (list_rev acc)
+    | a :: rest ->
+        let? la = lower_one a in
+        map_arms rest (la :: acc)
+  in
+  map_arms arms []
+
+def lower_rec_def lower name params val body =
+  match params with
+  | p :: more ->
+      let? lv = lower val in
+      let? lb = lower body in
+      ok_r (te_let_rec name p (lambda_params more lv) lb)
+  | [] ->
+      (match val with
+       | <"e_fn" | p :: more, fbody> ->
+           let? lf = lower fbody in
+           let? lb = lower body in
+           ok_r (te_let_rec name p (lambda_params more lf) lb)
+       | _ -> err_r "recursive definitions need a function parameter")
+
+def lower_expr depth node =
+  let rec go d e =
+    let sub x = go (d + 1) x in
+    match e with
+    | <"e_num" | n> -> ok_r (te_nat n)
+    | <"e_str" | s> -> ok_r (te_string s)
+    | <"e_kw" | s> -> ok_r (te_string s)
+    | <"e_bool" | b> -> ok_r (te_bool b)
+    | <"e_leaf" |> -> ok_r te_leaf
+    | <"e_var" | name> -> ok_r (te_var name)
+    | <"e_stem" | a> ->
+        let? la = sub a in
+        ok_r (te_stem la)
+    | <"e_fork" | a, b> ->
+        let? la = sub a in
+        let? lb = sub b in
+        ok_r (te_fork la lb)
+    | <"e_rose" | tag, args> ->
+        let? largs = lower_expr_list sub args in
+        ok_r (te_fork (te_string tag) (fold_rose_args largs))
+    | <"e_list" | items> ->
+        let? litems = lower_expr_list sub items in
+        ok_r (te_list litems)
+    | <"e_cons" | h, t> ->
+        let? lh = sub h in
+        let? lt = sub t in
+        ok_r (te_app (te_app (te_var "__list_cons") lh) lt)
+    | <"e_record" | fields> ->
+        let? lfields = lower_field_list sub fields in
+        ok_r (te_record lfields)
+    | <"e_field" | lhs, field> ->
+        let? ll = sub lhs in
+        ok_r (te_field ll field)
+    | <"e_fn" | params, body> ->
+        let? lb = sub body in
+        ok_r (lambda_params params lb)
+    | <"e_app" | f, x> ->
+        let? lf = sub f in
+        let? lx = sub x in
+        ok_r (te_app lf lx)
+    | <"e_binop" | op, a, b> ->
+        let? la = sub a in
+        let? lb = sub b in
+        ok_r (te_binop op la lb)
+    | <"e_not" | a> ->
+        let? la = sub a in
+        ok_r (te_if la (te_bool false) (te_bool true))
+    | <"e_neg" | a> ->
+        let? la = sub a in
+        ok_r (te_binop "-" (te_nat 0) la)
+    | <"e_prim" | name, args> -> lower_prim sub name args
+    | <"e_let" | name, true, params, val, body> ->
+        lower_rec_def sub name params val body
+    | <"e_let" | name, false, params, val, body> ->
+        let? lv = sub val in
+        let? lb = sub body in
+        ok_r (te_let name (lambda_params params lv) lb)
+    | <"e_let_pat" | pat, val, body> ->
+        let vn = "$lp" ++ int_to_bytes d in
+        let? lv = sub val in
+        let? lb = sub body in
+        ok_r (te_app (te_lam vn (lower_pat pat (te_var vn) lb)) lv)
+    | <"e_let_try" | pat, val, body> ->
+        let vn = "$lt" ++ int_to_bytes d in
+        let? lv = sub val in
+        let? lb = sub body in
+        ok_r (te_app (te_lam vn
+          (lower_pat pat (te_app (te_var "__tree_any") (te_var vn)) (te_ann lb ty_tree)))
+          (te_ann lv ty_tree))
+    | <"e_match" | scrut, arms> ->
+        let vn = "$sc" ++ int_to_bytes d in
+        let? ls = sub scrut in
+        let? body = lower_match_arms sub (te_var vn) arms in
+        ok_r (te_app (te_lam vn body) ls)
+    | _ -> err_r "unsupported expression in native checker"
+  in
+  go depth node
+
+-- Keep quantified variables from earlier definitions in a disjoint negative namespace.
+def rec namespace_type ty =
+  match ty with
+  | <"var" | id> when id >= 0 -> ty_var (0 - (id + 1))
+  | <"fun" | a, b> -> ty_fun (namespace_type a) (namespace_type b)
+  | <"list" | elem> -> ty_list (namespace_type elem)
+  | <"record" | fields> ->
+      ty_record (list_map
+        (fn f -> match f with | <k, v> -> <k, namespace_type v> | _ -> f)
+        fields)
+  | <"open_record" | fields, tail> ->
+      <"open_record" |
+        list_map
+          (fn f -> match f with | <k, v> -> <k, namespace_type v> | _ -> f)
+          fields,
+        namespace_type tail>
+  | _ -> ty
+
+def generalize_top ty =
+  typing_generalize [] <> (namespace_type ty)
+
+def contextual label res =
+  match res with
+  | <"err" | msg> -> err_r (label ++ ": " ++ msg)
+  | _ -> res
+
+def infer_ast env ast =
+  let? expr = lower_expr 0 ast in
+  let top_env = typing_env_extend "__top_barrier__" <"scheme" | [], ty_bool> env in
+  match typing_infer_with top_env expr with
+  | <"ok" | ty> -> ok_r ty
+  | <"err" | err> -> err_r (typing_pretty_error err)
+
+def lookup_pkg pkg_env pkg =
+  match kv_get pkg pkg_env with
+  | <"some" | sigs> -> <"some" | sigs>
+  | _ -> core_pkg_sigs pkg
+
+def rec extend_all env sigs =
+  match sigs with
+  | [] -> env
+  | <name, scheme> :: rest ->
+      extend_all (typing_env_extend name scheme env) rest
+  | _ :: rest -> extend_all env rest
+
+def rec apply_selective env pkg sigs syms =
+  match syms with
+  | [] -> ok_r env
+  | <name, alias> :: rest ->
+      (match kv_get name sigs with
+       | <"some" | scheme> ->
+           apply_selective (typing_env_extend alias scheme env) pkg sigs rest
+       | _ -> err_r ("no native type signature for " ++ pkg ++ ":" ++ name))
+  | _ -> err_r "invalid import symbol"
+
+def apply_import pkg_env env pkg syms =
+  match lookup_pkg pkg_env pkg with
+  | <"some" | sigs> ->
+      (match syms with
+       | [] -> ok_r (extend_all env sigs)
+       | _ -> apply_selective env pkg sigs syms)
+  | _ -> err_r ("unsupported import " ++ pkg)
+
+def def_to_expr name is_rec params body =
+  match is_rec with
+  | true -> <"e_let" | name, true, params, body, <"e_var" | name>>
+  | false ->
+      (match params with
+       | [] -> body
+       | _ -> <"e_fn" | params, body>)
+
+def check_specs env specs =
+  let rec check_accepts xs =
+    match xs with
+    | [] -> ok_r <>
+    | <label, expr> :: rest ->
+        let? ty = contextual ("accept " ++ label) (infer_ast env expr) in
+        (match ty == ty_bool with
+         | true -> check_accepts rest
+         | false ->
+             err_r ("accept " ++ label ++ ": expected Bool, got " ++ typing_pretty_type ty))
+    | _ -> err_r "invalid accept clause"
+  in
+  let rec go ss =
+    match ss with
+    | [] -> ok_r <>
+    | <"spec" | _, accepts> :: rest ->
+        let? _ = check_accepts accepts in
+        go rest
+    | _ :: rest -> go rest
+  in
+  go specs
+
+def select_exports defs =
+  let has_export = list_any (fn d -> match d with | <_, exp, _> -> exp | _ -> false) defs in
+  let rec collect xs acc =
+    match xs with
+    | [] -> list_rev acc
+    | <name, exp, scheme> :: rest ->
+        (match not has_export || exp with
+         | true -> collect rest (<name, scheme> :: acc)
+         | false -> collect rest acc)
+    | _ :: rest -> collect rest acc
+  in
+  collect defs []
+
+def check_module pkg_env source =
+  let? items = parse_source_items source in
+  let rec pass items env defs specs report =
+    match items with
+    | [] ->
+        let? _ = check_specs env (list_rev specs) in
+        ok_r (<report, select_exports (list_rev defs)>)
+    | <"import" | pkg, syms> :: rest ->
+        let? env2 = apply_import pkg_env env pkg syms in
+        pass rest env2 defs specs report
+    | <"spec" | target, accepts> :: rest ->
+        pass rest env defs (<"spec" | target, accepts> :: specs) report
+    | <"def" | name, exported, is_rec, params, body> :: rest ->
+        let expr = def_to_expr name is_rec params body in
+        let? ty = contextual name (infer_ast env expr) in
+        let scheme = generalize_top ty in
+        let env2 = typing_env_extend name scheme env in
+        let line = name ++ " : " ++ typing_pretty_type ty ++ "\n" in
+        pass rest env2 (<name, exported, scheme> :: defs) specs (report ++ line)
+    | _ -> err_r "unexpected top-level item"
+  in
+  pass items checker_internal_env [] [] ""
+
+-- Multi-package bundle format:
+-- @bundle\n
+-- <pkg_name>\t<byte_len>\n
+-- <exact byte_len bytes of source>\n
+-- ...
+def check_bundle payload =
+  let total = prim("bytes.len", payload) in
+  let rec go pos pkg_env report =
+    match pos >= total with
+    | true -> ok_r report
+    | false ->
+        let rest = bytes_slice_from payload pos in
+        let nl = bytes_find rest "\n" in
+        (match nl < 0 with
+         | true -> err_r "malformed bundle header"
+         | false ->
+             let header = prim("bytes.slice", payload, pos, nl) in
+             let tab = bytes_find header "\t" in
+             (match tab < 0 with
+              | true -> err_r "malformed bundle entry"
+              | false ->
+                  let pkg = prim("bytes.slice", header, 0, tab) in
+                  let len_s = bytes_slice_from header (tab + 1) in
+                  (match bytes_to_int len_s with
+                   | <"some" | slen> ->
+                       let start = pos + nl + 1 in
+                       let src = prim("bytes.slice", payload, start, slen) in
+                       let? <rep, exports> = contextual pkg (check_module pkg_env src) in
+                       let pkg_env2 = kv_set pkg exports pkg_env in
+                       let next_pos = start + slen + 1 in
+                       go next_pos pkg_env2 (report ++ "# " ++ pkg ++ "\n" ++ rep)
+                   | _ -> err_r ("invalid bundle length for " ++ pkg))))
+  in
+  go 8 [] ""
+
+export def check_source payload =
+  match bytes_starts_with "@bundle\n" payload with
+  | true ->
+      (match check_bundle payload with
+       | <"ok" | report> -> "ok\n" ++ report
+       | <"err" | msg> -> "error\n" ++ msg
+       | _ -> "error\ninvalid bundle checker result")
+  | false ->
+      (match check_module [] payload with
+       | <"ok" | <report, _>> -> "ok\n" ++ report
+       | <"err" | msg> -> "error\n" ++ msg
+       | _ -> "error\ninvalid typechecker result")
+
+def read_chunks count =
+  let rec go i acc =
+    match i >= count with
+    | true -> acc
+    | false ->
+        let key = "TUNA_C_" ++ int_to_bytes i in
+        (match prim("host.env_get", key) with
+         | <true, chunk> -> go (i + 1) (acc ++ chunk)
+         | _ -> acc)
+  in
+  go 0 ""
+
+def load_input arg =
+  match bytes_starts_with "@chunks:" arg with
+  | true ->
+      (match bytes_to_int (bytes_slice_from arg 8) with
+       | <"some" | n> -> read_chunks n
+       | _ -> "")
+  | false -> arg
+
+export def main arg = check_source (load_input arg)
+
+spec check_source "Check single-file and multi-package Tuna sources with Hindley-Milner typing."
+  status implemented
+  caps []
+  accept "checks a numeric application" =
+    check_source "def inc x = x + 1\ndef answer = inc 41"
+    == "ok\ninc : Nat -> Nat\nanswer : Nat\n"
+  accept "checks lists, cons, records, fields, and general match" =
+    let s =
+      "import \"core/std\" [list_map, bytes_len]\n"
+      ++ "def cfg = { host = \"localhost\"; port = 8080 }\n"
+      ++ "def rec sum xs = match xs with | [] -> 0 | h :: t -> h + sum t\n"
+      ++ "def res = sum (cfg.port :: [bytes_len cfg.host])\n"
+    in
+    bytes_starts_with "ok\n" (check_source s)
+  accept "checks forward spec references and rejects bad types" =
+    let good = "spec f \"d\" status implemented caps [] accept \"ok\" = f 1 == 2\ndef f x = x + 1" in
+    let bad = "def f x = x + 1\ndef b = f \"no\"" in
+    bytes_starts_with "ok\n" (check_source good)
+    && bytes_starts_with "error\nb: type mismatch" (check_source bad)

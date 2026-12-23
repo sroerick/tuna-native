@@ -1,0 +1,371 @@
+-- core/proof_kernel: Pure Tree-Calculus Equational & Structural-Induction Proof Kernel.
+-- 100% pure Tuna (caps [], zero Rocq, zero OCaml proof logic).
+--
+-- Expressions (first-class rose trees):
+--   <"const" | t>       literal Tree Calculus value
+--   <"var" | v>         symbolic variable (any tree / byte string)
+--   <"stem" | a>        symbolic stem
+--   <"fork" | a, b>     symbolic fork
+--   <"app" | f, x>      symbolic application
+--
+-- Context: list of <"eq" | lhs, rhs> hypotheses.
+--
+-- Proof objects (all 17 sound inference rules):
+--   <"refl" |> | <"hyp" |> | <"const_stem" |> | <"const_fork" |>
+--   <"beta_leaf" |> | <"beta_stem" |> | <"beta_k" |> | <"beta_s" |> | <"beta_tri" |>
+--   <"sym" | p> | <"cong_stem" | p>
+--   <"cong_fork" | p1, p2> | <"cong_app" | p1, p2> | <"trans" | mid, p1, p2>
+--   <"subst" | <"bind" | v, val_e>, <"eq" | lhs0, rhs0>, p>
+--   <"cases" | <"vars" | v, a, l, r>, <"branches" | pL, pS, pF>>
+--   <"ind"   | <"vars" | v, a, l, r>, <"branches" | pL, pS, pF>>
+
+spec check_proof
+  "Total, pure Tree-Calculus equational and structural-induction proof kernel (17 rules, caps [])."
+  status implemented
+  caps []
+  accept "refl accepts identical expressions" =
+    check_proof [] <"var" | "x"> <"var" | "x"> <"refl" |>
+  accept "refl rejects distinct expressions" =
+    not (check_proof [] <"var" | "x"> <"var" | "y"> <"refl" |>)
+  accept "beta_k accepts K x y = x for value y" =
+    let k_x = <"fork" | <"const" | <>>, <"var" | "x">> in
+    check_proof [] <"app" | k_x, <"var" | "y">> <"var" | "x"> <"beta_k" |>
+  accept "beta_k rejects non-value argument (call-by-value soundness)" =
+    let k_x = <"fork" | <"const" | <>>, <"var" | "x">> in
+    let non_val = <"app" | <"var" | "f">, <"var" | "z">> in
+    not (check_proof [] <"app" | k_x, non_val> <"var" | "x"> <"beta_k" |>)
+  accept "beta_k rejects non-value stored body (strict value redex)" =
+    let non_val = <"app" | <"var" | "f">, <"var" | "z">> in
+    let k_nv = <"fork" | <"const" | <>>, non_val> in
+    not (check_proof [] <"app" | k_nv, <"var" | "x">> non_val <"beta_k" |>)
+  accept "cases proves triage identity id(x) = x for all trees x" =
+    let id_node = <"fork" | <"fork" | <"const" | <>>, <"const" | <>>>, <"const" | <>>> in
+    let lhs = <"app" | id_node, <"var" | "x">> in
+    let rhs = <"var" | "x"> in
+    let p_leaf = <"beta_tri" |> in
+    let p_stem =
+      <"trans" | <"app" | <"const" | <>>, <"var" | "a">>,
+        <"beta_tri" |>,
+        <"beta_leaf" |>>
+    in
+    let p_fork =
+      <"trans" | <"app" | <"app" | <"const" | <>>, <"var" | "l">>, <"var" | "r">>,
+        <"beta_tri" |>,
+        <"trans" | <"app" | <"stem" | <"var" | "l">>, <"var" | "r">>,
+          <"cong_app" | <"beta_leaf" |>, <"refl" |>>,
+          <"beta_stem" |>>>
+    in
+    let pf = <"cases" | <"vars" | "x", "a", "l", "r">, <"branches" | p_leaf, p_stem, p_fork>> in
+    check_proof [] lhs rhs pf
+  accept "adversarial: rejects cases with non-fresh variable" =
+    let lhs = <"var" | "x"> in
+    let pf = <"cases" | <"vars" | "x", "x", "l", "r">, <"branches" | <"refl" |>, <"refl" |>, <"refl" |>>> in
+    not (check_proof [] lhs lhs pf)
+  accept "adversarial: rejects cases with duplicate branch variable" =
+    let lhs = <"var" | "x"> in
+    let pf = <"cases" | <"vars" | "x", "a", "a", "r">, <"branches" | <"refl" |>, <"refl" |>, <"refl" |>>> in
+    not (check_proof [] lhs lhs pf)
+  accept "adversarial: rejects ind when induction var is free in ctx" =
+    let ctx = [ <"eq" | <"var" | "x">, <"const" | <>>> ] in
+    let pf = <"ind" | <"vars" | "x", "a", "l", "r">, <"branches" | <"refl" |>, <"hyp" |>, <"hyp" |>>> in
+    not (check_proof ctx <"var" | "x"> <"const" | <>> pf)
+  accept "adversarial: rejects subst with non-value replacement" =
+    let non_val = <"app" | <"var" | "f">, <"var" | "y">> in
+    let pf = <"subst" | <"bind" | "x", non_val>, <"eq" | <"var" | "x">, <"var" | "x">>, <"refl" |>> in
+    not (check_proof [] non_val non_val pf)
+
+-- --- 1. Structural Predicates & Substitution ---
+
+export def rec is_val_expr e =
+  match e with
+  | <"const" | _>   -> true
+  | <"var" | _>     -> true
+  | <"stem" | a>    -> is_val_expr a
+  | <"fork" | a, b> -> is_val_expr a && is_val_expr b
+  | _               -> false
+
+export def has_var v e =
+  let rec go t =
+    match t with
+    | <"const" | _>   -> false
+    | <"var" | w>     -> v == w
+    | <"stem" | a>    -> go a
+    | <"fork" | a, b> -> go a || go b
+    | <"app" | f, x>  -> go f || go x
+    | _               -> false
+  in
+  go e
+
+export def ctx_has_var v ctx =
+  let rec go xs =
+    match xs with
+    | [] -> false
+    | <"eq" | a, b> :: rest -> has_var v a || has_var v b || go rest
+    | _ :: rest -> go rest
+  in
+  go ctx
+
+export def fresh_in_goal w goal =
+  match goal with
+  | <"goal" | ctx, lhs, rhs> ->
+      not (ctx_has_var w ctx || has_var w lhs || has_var w rhs)
+  | _ -> false
+
+export def subst_expr v rep e =
+  let rec go t =
+    match t with
+    | <"const" | c> -> <"const" | c>
+    | <"var" | w> ->
+        (match v == w with
+         | true  -> rep
+         | false -> <"var" | w>)
+    | <"stem" | a>    -> <"stem" | go a>
+    | <"fork" | a, b> -> <"fork" | go a, go b>
+    | <"app" | f, x>  -> <"app" | go f, go x>
+    | other           -> other
+  in
+  go e
+
+export def subst_ctx v rep ctx =
+  let rec go xs =
+    match xs with
+    | [] -> []
+    | <"eq" | a, b> :: rest ->
+        <"eq" | subst_expr v rep a, subst_expr v rep b> :: go rest
+    | other :: rest -> other :: go rest
+  in
+  go ctx
+
+def ctx_has_eq target ctx =
+  let rec go xs =
+    match xs with
+    | [] -> false
+    | h :: rest -> h == target || go rest
+  in
+  go ctx
+
+-- --- 2. Base / Beta Rule Checkers ---
+
+def check_const_stem lhs rhs =
+  match lhs with
+  | <"stem" | <"const" | a>> ->
+      (match rhs with
+       | <"const" | s> -> s == (<a>)
+       | _             -> false)
+  | _ -> false
+
+def check_const_fork lhs rhs =
+  match lhs with
+  | <"fork" | <"const" | a>, <"const" | b>> ->
+      (match rhs with
+       | <"const" | f> -> f == (<a, b>)
+       | _             -> false)
+  | _ -> false
+
+def check_beta_leaf lhs rhs =
+  match lhs with
+  | <"app" | <"const" | <>>, x> -> rhs == <"stem" | x>
+  | _ -> false
+
+def check_beta_stem lhs rhs =
+  match lhs with
+  | <"app" | <"stem" | a>, x> -> rhs == <"fork" | a, x>
+  | _ -> false
+
+def check_beta_k lhs rhs =
+  match lhs with
+  | <"app" | <"fork" | <"const" | <>>, y>, x> -> is_val_expr y && is_val_expr x && y == rhs
+  | _ -> false
+
+def check_beta_s lhs rhs =
+  match lhs with
+  | <"app" | <"fork" | <"stem" | a>, b>, x> ->
+      is_val_expr a && is_val_expr b && is_val_expr x
+      && rhs == <"app" | <"app" | a, x>, <"app" | b, x>>
+  | _ -> false
+
+def check_beta_tri_inner tri x rhs =
+  match tri with
+  | <"tri" | a, b, c> ->
+      (match x with
+       | <"const" | <>> -> rhs == a
+       | <"stem" | u> -> is_val_expr u && rhs == <"app" | b, u>
+       | <"fork" | u, v> -> is_val_expr u && is_val_expr v && rhs == <"app" | <"app" | c, u>, v>
+       | _ -> false)
+  | _ -> false
+
+def check_beta_tri lhs rhs =
+  match lhs with
+  | <"app" | <"fork" | <"fork" | a, b>, c>, x> ->
+      is_val_expr a && is_val_expr b && is_val_expr c
+      && check_beta_tri_inner <"tri" | a, b, c> x rhs
+  | _ -> false
+
+def check_leaf_rule goal pf =
+  match goal with
+  | <"goal" | ctx, lhs, rhs> ->
+      (match pf with
+       | <"refl" |>       -> lhs == rhs
+       | <"hyp" |>        -> ctx_has_eq <"eq" | lhs, rhs> ctx
+       | <"const_stem" |> -> check_const_stem lhs rhs
+       | <"const_fork" |> -> check_const_fork lhs rhs
+       | <"beta_leaf" |>  -> check_beta_leaf lhs rhs
+       | <"beta_stem" |>  -> check_beta_stem lhs rhs
+       | <"beta_k" |>     -> check_beta_k lhs rhs
+       | <"beta_s" |>     -> check_beta_s lhs rhs
+       | <"beta_tri" |>   -> check_beta_tri lhs rhs
+       | _                -> false)
+  | _ -> false
+
+-- --- 3. Congruence, Subst, Cases, and Induction Helpers ---
+
+def check_sym chk goal p =
+  match goal with
+  | <"goal" | ctx, lhs, rhs> -> chk (<(<"goal" | ctx, rhs, lhs>), p>)
+  | _ -> false
+
+def check_trans chk goal pf =
+  match goal with
+  | <"goal" | ctx, lhs, rhs> ->
+      (match pf with
+       | <"trans" | mid, p1, p2> ->
+           chk (<(<"goal" | ctx, lhs, mid>), p1>) && chk (<(<"goal" | ctx, mid, rhs>), p2>)
+       | _ -> false)
+  | _ -> false
+
+def check_cong_stem chk goal p =
+  match goal with
+  | <"goal" | ctx, <"stem" | a>, <"stem" | b>> -> chk (<(<"goal" | ctx, a, b>), p>)
+  | _ -> false
+
+def check_cong_fork chk goal pf =
+  match goal with
+  | <"goal" | ctx, <"fork" | a1, b1>, <"fork" | a2, b2>> ->
+      (match pf with
+       | <"cong_fork" | p1, p2> ->
+           chk (<(<"goal" | ctx, a1, a2>), p1>) && chk (<(<"goal" | ctx, b1, b2>), p2>)
+       | _ -> false)
+  | _ -> false
+
+def check_cong_app chk goal pf =
+  match goal with
+  | <"goal" | ctx, <"app" | f1, x1>, <"app" | f2, x2>> ->
+      (match pf with
+       | <"cong_app" | p1, p2> ->
+           chk (<(<"goal" | ctx, f1, f2>), p1>) && chk (<(<"goal" | ctx, x1, x2>), p2>)
+       | _ -> false)
+  | _ -> false
+
+def check_subst_eqs goal bind eq0 =
+  match goal with
+  | <"goal" | _, lhs, rhs> ->
+      (match bind with
+       | <"bind" | v, val_e> ->
+           (match eq0 with
+            | <"eq" | lhs0, rhs0> ->
+                is_val_expr val_e
+                && subst_expr v val_e lhs0 == lhs
+                && subst_expr v val_e rhs0 == rhs
+            | _ -> false)
+       | _ -> false)
+  | _ -> false
+
+def check_subst chk goal pf =
+  match pf with
+  | <"subst" | bind, eq0, p> ->
+      check_subst_eqs goal bind eq0
+      && (match eq0 with
+          | <"eq" | lhs0, rhs0> -> chk (<(<"goal" | [], lhs0, rhs0>), p>)
+          | _ -> false)
+  | _ -> false
+
+def check_vars_fresh vars goal =
+  match vars with
+  | <"vars" | v, a, l, r> ->
+      fresh_in_goal a goal && fresh_in_goal l goal && fresh_in_goal r goal
+      && v != a && v != l && v != r && a != l && a != r && l != r
+  | _ -> false
+
+def subst_goal v rep goal =
+  match goal with
+  | <"goal" | ctx, lhs, rhs> ->
+      <"goal" | subst_ctx v rep ctx, subst_expr v rep lhs, subst_expr v rep rhs>
+  | other -> other
+
+def check_cases chk goal pf =
+  match pf with
+  | <"cases" | vars, <"branches" | pL, pS, pF>> ->
+      check_vars_fresh vars goal
+      && (match vars with
+          | <"vars" | v, a, l, r> ->
+              chk (<subst_goal v <"const" | <>> goal, pL>)
+              && chk (<subst_goal v <"stem" | <"var" | a>> goal, pS>)
+              && chk (<subst_goal v <"fork" | <"var" | l>, <"var" | r>> goal, pF>)
+          | _ -> false)
+  | _ -> false
+
+def goal_ctx_free_of v goal =
+  match goal with
+  | <"goal" | ctx, _, _> -> not (ctx_has_var v ctx)
+  | _ -> false
+
+def ind_leaf_goal v goal =
+  match goal with
+  | <"goal" | ctx, lhs, rhs> ->
+      <"goal" | ctx, subst_expr v <"const" | <>> lhs, subst_expr v <"const" | <>> rhs>
+  | other -> other
+
+def ind_stem_goal v a goal =
+  match goal with
+  | <"goal" | ctx, lhs, rhs> ->
+      let ih = <"eq" | subst_expr v <"var" | a> lhs, subst_expr v <"var" | a> rhs> in
+      let rep = <"stem" | <"var" | a>> in
+      <"goal" | ih :: ctx, subst_expr v rep lhs, subst_expr v rep rhs>
+  | other -> other
+
+def ind_fork_goal v l r goal =
+  match goal with
+  | <"goal" | ctx, lhs, rhs> ->
+      let ihl = <"eq" | subst_expr v <"var" | l> lhs, subst_expr v <"var" | l> rhs> in
+      let ihr = <"eq" | subst_expr v <"var" | r> lhs, subst_expr v <"var" | r> rhs> in
+      let rep = <"fork" | <"var" | l>, <"var" | r>> in
+      <"goal" | ihl :: ihr :: ctx, subst_expr v rep lhs, subst_expr v rep rhs>
+  | other -> other
+
+def check_ind chk goal pf =
+  match pf with
+  | <"ind" | vars, <"branches" | pL, pS, pF>> ->
+      check_vars_fresh vars goal
+      && (match vars with
+          | <"vars" | v, a, l, r> ->
+              goal_ctx_free_of v goal
+              && chk (<ind_leaf_goal v goal, pL>)
+              && chk (<ind_stem_goal v a goal, pS>)
+              && chk (<ind_fork_goal v l r goal, pF>)
+          | _ -> false)
+  | _ -> false
+
+-- --- 4. Top-Level Entry Points ---
+
+def check_dispatch chk goal pf =
+  match pf with
+  | <"sym" | p>          -> check_sym chk goal p
+  | <"trans" | _, _, _>  -> check_trans chk goal pf
+  | <"cong_stem" | p>    -> check_cong_stem chk goal p
+  | <"cong_fork" | _, _> -> check_cong_fork chk goal pf
+  | <"cong_app" | _, _>  -> check_cong_app chk goal pf
+  | <"subst" | _, _, _>  -> check_subst chk goal pf
+  | <"cases" | _, _>     -> check_cases chk goal pf
+  | <"ind" | _, _>       -> check_ind chk goal pf
+  | _                    -> check_leaf_rule goal pf
+
+def rec check_step req =
+  match req with
+  | <goal, pf> -> check_dispatch check_step goal pf
+  | _          -> false
+
+export def check_goal goal pf =
+  check_step (<goal, pf>)
+
+export def check_proof ctx lhs rhs pf =
+  check_step (<(<"goal" | ctx, lhs, rhs>), pf>)

@@ -1,0 +1,420 @@
+-- core/source_check_sigs: Hindley-Milner signatures for core/* stdlib packages and primitives.
+import "core/typing" [
+  ty_bool, ty_nat, ty_string, ty_tree, ty_unit, ty_var, ty_list, ty_fun
+]
+
+-- Quantified negative type variables (never collide with fresh inference vars >= 0).
+def ta = ty_var (-1)
+def tb = ty_var (-2)
+def tc = ty_var (-3)
+
+def fn1 a r = ty_fun a r
+def fn2 a b r = ty_fun a (ty_fun b r)
+def fn3 a b c r = ty_fun a (ty_fun b (ty_fun c r))
+def fn4 a b c d r = ty_fun a (ty_fun b (ty_fun c (ty_fun d r)))
+
+def mono ty = <"scheme" | [], ty>
+def poly1 ty = <"scheme" | [-1], ty>
+def poly2 ty = <"scheme" | [-1; -2], ty>
+def poly3 ty = <"scheme" | [-1; -2; -3], ty>
+
+def std_list_sigs = [
+  <"list_len", poly1 (fn1 (ty_list ta) ty_nat)>;
+  <"list_rev", poly1 (fn1 (ty_list ta) (ty_list ta))>;
+  <"list_rev_acc", poly1 (fn2 (ty_list ta) (ty_list ta) (ty_list ta))>;
+  <"list_append", poly1 (fn2 (ty_list ta) (ty_list ta) (ty_list ta))>;
+  <"list_concat", poly1 (fn1 (ty_list (ty_list ta)) (ty_list ta))>;
+  <"list_map", poly2 (fn2 (fn1 ta tb) (ty_list ta) (ty_list tb))>;
+  <"list_filter", poly1 (fn2 (fn1 ta ty_bool) (ty_list ta) (ty_list ta))>;
+  <"list_fold", poly2 (fn3 (fn2 ta tb ta) ta (ty_list tb) ta)>;
+  <"list_any", poly1 (fn2 (fn1 ta ty_bool) (ty_list ta) ty_bool)>;
+  <"list_all", poly1 (fn2 (fn1 ta ty_bool) (ty_list ta) ty_bool)>;
+  <"list_mem", poly1 (fn2 ta (ty_list ta) ty_bool)>;
+  <"list_nth", poly1 (fn2 ty_nat (ty_list ta) ty_tree)>;
+  <"list_take", poly1 (fn2 ty_nat (ty_list ta) (ty_list ta))>;
+  <"list_drop", poly1 (fn2 ty_nat (ty_list ta) (ty_list ta))>;
+  <"split_half", poly1 (fn1 (ty_list ta) ty_tree)>;
+  <"merge_by", poly1 (fn3 (fn2 ta ta ty_nat) (ty_list ta) (ty_list ta) (ty_list ta))>;
+  <"sort_by", poly1 (fn2 (fn2 ta ta ty_nat) (ty_list ta) (ty_list ta))>;
+  <"sort_bytes", mono (fn1 (ty_list ty_string) (ty_list ty_string))>;
+  <"dedup", poly1 (fn1 (ty_list ta) (ty_list ta))>;
+  <"has_dups", poly1 (fn1 (ty_list ta) ty_bool)>
+]
+
+def std_opt_kv_sigs = [
+  <"option_is_some", mono (fn1 ty_tree ty_bool)>;
+  <"option_unwrap_or", poly1 (fn2 ta ty_tree ta)>;
+  <"option_map", poly2 (fn2 (fn1 ta tb) ty_tree ty_tree)>;
+  <"option_bind", poly1 (fn2 (fn1 ta ty_tree) ty_tree ty_tree)>;
+  <"option_ok_or", poly1 (fn2 ta ty_tree ty_tree)>;
+  <"result_is_ok", mono (fn1 ty_tree ty_bool)>;
+  <"result_unwrap_or", poly1 (fn2 ta ty_tree ta)>;
+  <"result_map", poly2 (fn2 (fn1 ta tb) ty_tree ty_tree)>;
+  <"result_bind", poly1 (fn2 (fn1 ta ty_tree) ty_tree ty_tree)>;
+  <"result_map_err", poly2 (fn2 (fn1 ta tb) ty_tree ty_tree)>;
+  <"kv_get", poly2 (fn2 ta tb ty_tree)>;
+  <"kv_has", poly2 (fn2 ta tb ty_bool)>;
+  <"kv_del", poly2 (fn2 ta tb tb)>;
+  <"kv_set", poly3 (fn3 ta tb tc tc)>;
+  <"kv_keys", poly1 (fn1 ta (ty_list ty_string))>;
+  <"kv_sort", poly1 (fn1 ta ta)>
+]
+
+def std_bytes_int_sigs = [
+  <"bytes_len", mono (fn1 ty_string ty_nat)>;
+  <"bytes_slice", mono (fn3 ty_string ty_nat ty_nat ty_string)>;
+  <"bytes_at", mono (fn2 ty_string ty_nat ty_nat)>;
+  <"bytes_find", mono (fn2 ty_string ty_string ty_nat)>;
+  <"bytes_sha256", mono (fn1 ty_string ty_string)>;
+  <"int_to_bytes", mono (fn1 ty_nat ty_string)>;
+  <"bytes_to_int", mono (fn1 ty_string ty_tree)>;
+  <"bytes_starts_with", mono (fn2 ty_string ty_string ty_bool)>;
+  <"bytes_ends_with", mono (fn2 ty_string ty_string ty_bool)>;
+  <"bytes_contains", mono (fn2 ty_string ty_string ty_bool)>;
+  <"bytes_slice_from", mono (fn2 ty_string ty_nat ty_string)>;
+  <"bytes_split_first", mono (fn2 ty_string ty_string ty_tree)>;
+  <"bytes_split", mono (fn2 ty_string ty_string (ty_list ty_string))>;
+  <"bytes_join", mono (fn2 ty_string (ty_list ty_string) ty_string)>;
+  <"is_ws_byte", mono (fn1 ty_nat ty_bool)>;
+  <"bytes_trim", mono (fn1 ty_string ty_string)>;
+  <"bytes_replace", mono (fn3 ty_string ty_string ty_string ty_string)>;
+  <"int_band", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"int_bor", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"int_bxor", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"int_bnot", mono (fn1 ty_nat ty_nat)>;
+  <"int_shl", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"int_shr", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"int_ashr", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"min_int", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"max_int", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"clamp", mono (fn3 ty_nat ty_nat ty_nat ty_nat)>;
+  <"safe_slice", mono (fn3 ty_string ty_nat ty_nat ty_string)>;
+  <"safe_slice_from", mono (fn2 ty_string ty_nat ty_string)>;
+  <"safe_at", mono (fn2 ty_string ty_nat ty_nat)>;
+  <"safe_at_opt", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"bytes_cmp", mono (fn2 ty_string ty_string ty_nat)>;
+  <"bytes_lt", mono (fn2 ty_string ty_string ty_bool)>;
+  <"bytes_le", mono (fn2 ty_string ty_string ty_bool)>;
+  <"bytes_gt", mono (fn2 ty_string ty_string ty_bool)>;
+  <"bytes_ge", mono (fn2 ty_string ty_string ty_bool)>;
+  <"is_digit", mono (fn1 ty_nat ty_bool)>;
+  <"is_upper", mono (fn1 ty_nat ty_bool)>;
+  <"is_lower", mono (fn1 ty_nat ty_bool)>;
+  <"is_alpha", mono (fn1 ty_nat ty_bool)>;
+  <"is_alnum", mono (fn1 ty_nat ty_bool)>;
+  <"is_hex", mono (fn1 ty_nat ty_bool)>;
+  <"hex_val", mono (fn1 ty_nat ty_nat)>;
+  <"byte_lut", mono ty_string>;
+  <"byte_str", mono (fn1 ty_nat ty_string)>;
+  <"ascii_lower", mono (fn1 ty_string ty_string)>;
+  <"pow2", mono (fn1 ty_nat ty_nat)>
+]
+
+def utf8_sigs = [
+  <"utf8_sequence_length", mono (fn1 ty_nat ty_nat)>;
+  <"utf8_next", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"utf8_validate", mono (fn1 ty_string ty_bool)>;
+  <"utf8_encode", mono (fn1 ty_nat ty_tree)>
+]
+
+def json_sigs = [
+  <"json_escape", mono (fn1 ty_string ty_string)>;
+  <"json_encode", mono (fn1 ty_tree ty_string)>;
+  <"json_parse", mono (fn1 ty_string ty_tree)>;
+  <"json_get", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"json_as_str", mono (fn1 ty_tree ty_tree)>;
+  <"json_as_int", mono (fn1 ty_tree ty_tree)>;
+  <"json_as_num", mono (fn1 ty_tree ty_tree)>;
+  <"json_as_bool", mono (fn1 ty_tree ty_tree)>;
+  <"json_as_arr", mono (fn1 ty_tree ty_tree)>;
+  <"json_as_obj", mono (fn1 ty_tree ty_tree)>;
+  <"jnull", mono ty_tree>;
+  <"jbool", mono (fn1 ty_bool ty_tree)>;
+  <"jint", mono (fn1 ty_nat ty_tree)>;
+  <"jnum", mono (fn1 ty_string ty_tree)>;
+  <"jstr", mono (fn1 ty_string ty_tree)>;
+  <"jarr", mono (fn1 (ty_list ty_tree) ty_tree)>;
+  <"jobj", poly1 (fn1 ta ty_tree)>;
+  <"jget_str", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"jget_int", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"jget_num", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"jget_bool", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"jget_arr", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"jget_obj", mono (fn2 ty_string ty_tree ty_tree)>
+]
+
+def bytes_pkg_sigs = [
+  <"byte_of", mono (fn1 ty_nat ty_string)>;
+  <"bytes_from_list", mono (fn1 (ty_list ty_nat) ty_string)>;
+  <"bytes_to_list", mono (fn1 ty_string (ty_list ty_nat))>;
+  <"u16_be", mono (fn1 ty_nat ty_string)>;
+  <"u24_be", mono (fn1 ty_nat ty_string)>;
+  <"u32_be", mono (fn1 ty_nat ty_string)>;
+  <"u16_le", mono (fn1 ty_nat ty_string)>;
+  <"u32_le", mono (fn1 ty_nat ty_string)>;
+  <"u64_le", mono (fn1 ty_nat ty_string)>;
+  <"read_u8", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"read_u16_be", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"read_u24_be", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"read_u32_be", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"read_u16_le", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"read_u32_le", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"vlq_encode", mono (fn1 ty_nat ty_string)>;
+  <"vlq_decode", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"reader_new", mono (fn1 ty_string ty_tree)>;
+  <"reader_pos", mono (fn1 ty_tree ty_nat)>;
+  <"reader_remaining", mono (fn1 ty_tree ty_nat)>;
+  <"reader_eof", mono (fn1 ty_tree ty_bool)>;
+  <"reader_take", mono (fn2 ty_nat ty_tree ty_tree)>;
+  <"reader_u8", mono (fn1 ty_tree ty_tree)>;
+  <"reader_u16_be", mono (fn1 ty_tree ty_tree)>;
+  <"reader_u32_be", mono (fn1 ty_tree ty_tree)>;
+  <"reader_u16_le", mono (fn1 ty_tree ty_tree)>;
+  <"reader_u32_le", mono (fn1 ty_tree ty_tree)>;
+  <"reader_vlq", mono (fn1 ty_tree ty_tree)>;
+  <"writer_new", mono (ty_list ty_string)>;
+  <"writer_push", mono (fn2 ty_string (ty_list ty_string) (ty_list ty_string))>;
+  <"writer_u8", mono (fn2 ty_nat (ty_list ty_string) (ty_list ty_string))>;
+  <"writer_u16_be", mono (fn2 ty_nat (ty_list ty_string) (ty_list ty_string))>;
+  <"writer_u24_be", mono (fn2 ty_nat (ty_list ty_string) (ty_list ty_string))>;
+  <"writer_u32_be", mono (fn2 ty_nat (ty_list ty_string) (ty_list ty_string))>;
+  <"writer_u16_le", mono (fn2 ty_nat (ty_list ty_string) (ty_list ty_string))>;
+  <"writer_u32_le", mono (fn2 ty_nat (ty_list ty_string) (ty_list ty_string))>;
+  <"writer_vlq", mono (fn2 ty_nat (ty_list ty_string) (ty_list ty_string))>;
+  <"writer_finish", mono (fn1 (ty_list ty_string) ty_string)>;
+  <"hex_encode", mono (fn1 ty_string ty_string)>;
+  <"hex_decode", mono (fn1 ty_string ty_tree)>;
+  <"base64_encode", mono (fn1 ty_string ty_string)>;
+  <"base64_decode", mono (fn1 ty_string ty_tree)>;
+  <"data_uri", mono (fn2 ty_string ty_string ty_string)>
+]
+
+def sexp_sigs = [
+  <"span_line", mono (fn1 ty_tree ty_nat)>;
+  <"span_col", mono (fn1 ty_tree ty_nat)>;
+  <"span_offset", mono (fn1 ty_tree ty_nat)>;
+  <"diag_new", mono (fn3 ty_tree ty_string ty_string ty_tree)>;
+  <"sexp_span", mono (fn1 ty_tree ty_tree)>;
+  <"sexp_unspan", mono (fn1 ty_tree ty_tree)>;
+  <"diag_at", mono (fn3 ty_tree ty_string ty_string ty_tree)>;
+  <"diag_add_ctx", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"result_ctx", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"diag_format", mono (fn2 ty_string ty_tree ty_string)>;
+  <"parse_sexps_spanned", mono (fn1 ty_string ty_tree)>;
+  <"strip_spans", mono (fn1 ty_tree ty_tree)>;
+  <"parse_sexps", mono (fn1 ty_string ty_tree)>;
+  <"sexp_to_bytes", mono (fn1 ty_tree ty_string)>;
+  <"sexp_as_atom", mono (fn1 ty_tree ty_tree)>;
+  <"sexp_as_list", mono (fn1 ty_tree ty_tree)>;
+  <"sexp_head_args", mono (fn1 ty_tree ty_tree)>;
+  <"sexp_expect_head", mono (fn2 ty_string ty_tree ty_tree)>
+]
+
+def proof_sigs = [
+  <"is_val_expr", mono (fn1 ty_tree ty_bool)>;
+  <"check_proof", mono (fn4 (ty_list ty_tree) ty_tree ty_tree ty_tree ty_bool)>;
+  <"subst_expr", mono (fn3 ty_string ty_tree ty_tree ty_tree)>;
+  <"subst_ctx", mono (fn3 ty_string ty_tree (ty_list ty_tree) (ty_list ty_tree))>;
+  <"prove_reduce", mono (fn4 ty_nat (ty_list ty_tree) ty_tree ty_tree ty_tree)>;
+  <"verify_tpf", mono (fn1 ty_string ty_tree)>;
+  <"parse_sexps", mono (fn1 ty_string ty_tree)>;
+  <"elab_expr", mono (fn2 (ty_list ty_tree) ty_tree ty_tree)>
+]
+
+def typing_pkg_sigs = [
+  <"ty_bool", mono ty_tree>;
+  <"ty_nat", mono ty_tree>;
+  <"ty_string", mono ty_tree>;
+  <"ty_tree", mono ty_tree>;
+  <"ty_unit", mono ty_tree>;
+  <"ty_var", mono (fn1 ty_nat ty_tree)>;
+  <"ty_list", mono (fn1 ty_tree ty_tree)>;
+  <"ty_fun", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"ty_record", mono (fn1 (ty_list ty_tree) ty_tree)>;
+  <"typing_subst_apply", mono (fn2 (ty_list ty_tree) ty_tree ty_tree)>;
+  <"typing_unify", mono (fn3 ty_tree ty_tree (ty_list ty_tree) ty_tree)>;
+  <"typing_free_vars", mono (fn1 ty_tree (ty_list ty_nat))>;
+  <"typing_generalize", mono (fn3 (ty_list ty_tree) (ty_list ty_tree) ty_tree ty_tree)>;
+  <"typing_instantiate", mono (fn2 ty_tree ty_nat ty_tree)>;
+  <"typing_env_empty", mono (ty_list ty_tree)>;
+  <"typing_env_extend", mono (fn3 ty_string ty_tree (ty_list ty_tree) (ty_list ty_tree))>;
+  <"typing_env_lookup", mono (fn2 ty_string (ty_list ty_tree) ty_tree)>;
+  <"typing_type_eq", mono (fn2 ty_tree ty_tree ty_bool)>;
+  <"typing_pretty_type", mono (fn1 ty_tree ty_string)>;
+  <"typing_pretty_error", mono (fn1 ty_tree ty_string)>;
+  <"te_bool", mono (fn1 ty_bool ty_tree)>;
+  <"te_nat", mono (fn1 ty_nat ty_tree)>;
+  <"te_string", mono (fn1 ty_string ty_tree)>;
+  <"te_tree", poly1 (fn1 ta ty_tree)>;
+  <"te_unit", mono ty_tree>;
+  <"te_var", mono (fn1 ty_string ty_tree)>;
+  <"te_lam", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"te_app", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"te_let", mono (fn3 ty_string ty_tree ty_tree ty_tree)>;
+  <"te_let_rec", mono (fn4 ty_string ty_string ty_tree ty_tree ty_tree)>;
+  <"te_if", mono (fn3 ty_tree ty_tree ty_tree ty_tree)>;
+  <"te_list", mono (fn1 (ty_list ty_tree) ty_tree)>;
+  <"te_record", mono (fn1 (ty_list ty_tree) ty_tree)>;
+  <"te_field", mono (fn2 ty_tree ty_string ty_tree)>;
+  <"te_ann", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"te_binop", mono (fn3 ty_string ty_tree ty_tree ty_tree)>;
+  <"te_leaf", mono ty_tree>;
+  <"te_stem", mono (fn1 ty_tree ty_tree)>;
+  <"te_fork", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"typing_infer_with", mono (fn2 (ty_list ty_tree) ty_tree ty_tree)>;
+  <"typing_infer", mono (fn1 ty_tree ty_tree)>;
+  <"typing_check_with", mono (fn3 (ty_list ty_tree) ty_tree ty_tree ty_tree)>;
+  <"typing_check", mono (fn2 ty_tree ty_tree ty_tree)>
+]
+
+def http_sigs = [
+  <"url_decode", mono (fn1 ty_string ty_string)>;
+  <"parse_query", mono (fn1 ty_string (ty_list ty_tree))>;
+  <"parse_form", mono (fn1 ty_string (ty_list ty_tree))>;
+  <"parse_request", mono (fn1 ty_string ty_tree)>;
+  <"header_get", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"req_method", mono (fn1 ty_tree ty_string)>;
+  <"req_path", mono (fn1 ty_tree ty_string)>;
+  <"req_query", mono (fn1 ty_tree (ty_list ty_tree))>;
+  <"req_query_param", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"req_headers", mono (fn1 ty_tree (ty_list ty_tree))>;
+  <"req_body", mono (fn1 ty_tree ty_string)>;
+  <"req_json", mono (fn1 ty_tree ty_tree)>;
+  <"parse_cookies", mono (fn1 ty_tree (ty_list ty_tree))>;
+  <"cookie_get", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"bearer_token", mono (fn1 ty_tree ty_tree)>;
+  <"frame_request", mono (fn1 ty_string ty_tree)>;
+  <"format_response_headers", poly1 (fn4 ty_string ty_string ty_string (fn2 ta ty_string ty_string))>;
+  <"format_response", mono (fn4 ty_string ty_string ty_string ty_string ty_string)>;
+  <"json_response_headers", mono (fn4 ty_string ty_string (ty_list ty_tree) ty_tree ty_string)>;
+  <"json_response", mono (fn3 ty_string ty_string ty_tree ty_string)>;
+  <"html_response_headers", mono (fn4 ty_string ty_string (ty_list ty_tree) ty_string ty_string)>;
+  <"html_response", mono (fn3 ty_string ty_string ty_string ty_string)>;
+  <"redirect_response_headers", mono (fn2 ty_string (ty_list ty_tree) ty_string)>;
+  <"redirect_response", mono (fn1 ty_string ty_string)>;
+  <"param_get", poly1 (fn2 ty_string ta ty_tree)>;
+  <"match_pattern", mono (fn2 ty_string ty_string ty_tree)>;
+  <"mux", poly1 (fn2 (ty_list ty_tree) ty_tree ta)>;
+  <"with_auth", poly2 (fn4 (fn1 ty_tree ty_bool) (fn1 ty_tree ty_tree) (fn1 ty_tree ta) (fn1 ty_tree ta) (fn1 ty_tree ta))>;
+  <"handle_raw", mono (fn1 ty_string ty_string)>;
+  <"serve_conn", poly1 (fn2 (fn1 ty_tree ty_string) ta ty_tree)>;
+  <"handle_conn", poly1 (fn1 ta ty_tree)>
+]
+
+def rec append_all xs ys =
+  match xs with
+  | [] -> ys
+  | h :: t -> h :: append_all t ys
+
+export def core_pkg_sigs pkg =
+  match pkg with
+  | "core/std" ->
+      <"some" | append_all std_list_sigs (append_all std_opt_kv_sigs std_bytes_int_sigs)>
+  | "core/utf8" -> <"some" | utf8_sigs>
+  | "core/json" -> <"some" | json_sigs>
+  | "core/bytes" -> <"some" | bytes_pkg_sigs>
+  | "core/sexp" -> <"some" | sexp_sigs>
+  | "core/http" -> <"some" | http_sigs>
+  | "core/proof_kernel" -> <"some" | proof_sigs>
+  | "core/prover" -> <"some" | proof_sigs>
+  | "core/tpf" -> <"some" | proof_sigs>
+  | "core/typing" -> <"some" | typing_pkg_sigs>
+  | _ -> <"none" |>
+
+-- Primitive descriptors: <"some" | arity, helper_var_name, return_ty>
+export def prim_sig name =
+  match name with
+  | "int.add" -> <"some" | 2, "__prim_2_nat_nat", ty_nat>
+  | "int.sub" -> <"some" | 2, "__prim_2_nat_nat", ty_nat>
+  | "int.mul" -> <"some" | 2, "__prim_2_nat_nat", ty_nat>
+  | "int.div" -> <"some" | 2, "__prim_2_nat_nat", ty_nat>
+  | "int.mod" -> <"some" | 2, "__prim_2_nat_nat", ty_nat>
+  | "int.cmp" -> <"some" | 2, "__prim_2_nat_nat", ty_nat>
+  | "int.band" -> <"some" | 2, "__prim_2_nat_nat", ty_nat>
+  | "int.bor" -> <"some" | 2, "__prim_2_nat_nat", ty_nat>
+  | "int.bxor" -> <"some" | 2, "__prim_2_nat_nat", ty_nat>
+  | "int.shl" -> <"some" | 2, "__prim_2_nat_nat", ty_nat>
+  | "int.shr" -> <"some" | 2, "__prim_2_nat_nat", ty_nat>
+  | "int.ashr" -> <"some" | 2, "__prim_2_nat_nat", ty_nat>
+  | "int.bnot" -> <"some" | 1, "__prim_1_nat_nat", ty_nat>
+  | "int.to_bytes" -> <"some" | 1, "__prim_1_nat_str", ty_string>
+  | "bytes.len" -> <"some" | 1, "__prim_1_str_nat", ty_nat>
+  | "bytes.at" -> <"some" | 2, "__prim_2_str_nat_nat", ty_nat>
+  | "bytes.slice" -> <"some" | 3, "__prim_3_str_nat_nat_str", ty_string>
+  | "bytes.concat" -> <"some" | 2, "__prim_2_str_str_str", ty_string>
+  | "bytes.eq" -> <"some" | 2, "__prim_2_str_str_bool", ty_bool>
+  | "bytes.find" -> <"some" | 2, "__prim_2_str_str_nat", ty_nat>
+  | "bytes.sha256" -> <"some" | 1, "__prim_1_str_str", ty_string>
+  | "bytes.to_int" -> <"some" | 1, "__prim_1_str_tree", ty_tree>
+  | "tree.eq" -> <"some" | 2, "__prim_2_eq", ty_bool>
+  | "tree.size" -> <"some" | 1, "__prim_1_any_nat", ty_nat>
+  | "tree.hash" -> <"some" | 1, "__prim_1_any_str", ty_string>
+  | "tree.step" -> <"some" | 3, "__prim_3_step", ty_tree>
+  | "store.get" -> <"some" | 1, "__prim_1_str_tree", ty_tree>
+  | "store.put" -> <"some" | 1, "__prim_1_any_str", ty_string>
+  | "store.get_root" -> <"some" | 1, "__prim_1_str_tree", ty_tree>
+  | "store.cas_root" -> <"some" | 3, "__prim_3_cas_root", ty_bool>
+  | "actor.self" -> <"some" | 0, "__prim_1_any_tree", ty_tree>
+  | "actor.spawn" -> <"some" | 2, "__prim_2_any_any_tree", ty_tree>
+  | "actor.send" -> <"some" | 2, "__prim_2_any_any_tree", ty_tree>
+  | "actor.recv" -> <"some" | 0, "__prim_1_any_tree", ty_tree>
+  | "tcp.listen" -> <"some" | 1, "__prim_1_any_tree", ty_tree>
+  | "tcp.accept" -> <"some" | 1, "__prim_1_any_tree", ty_tree>
+  | "tcp.connect" -> <"some" | 2, "__prim_2_str_nat_tree", ty_tree>
+  | "tcp.read" -> <"some" | 2, "__prim_2_any_nat_str", ty_string>
+  | "tcp.write" -> <"some" | 2, "__prim_2_any_str_tree", ty_tree>
+  | "tcp.send" -> <"some" | 2, "__prim_2_any_str_tree", ty_tree>
+  | "tcp.close" -> <"some" | 1, "__prim_1_any_tree", ty_tree>
+  | "http.fetch" -> <"some" | 4, "__prim_4_http", ty_tree>
+  | "http.fetch_stream" -> <"some" | 4, "__prim_4_http", ty_tree>
+  | "http.request" -> <"some" | 1, "__prim_1_any_tree", ty_tree>
+  | "host.now_ns" -> <"some" | 0, "__prim_1_any_nat", ty_nat>
+  | "host.random_bytes" -> <"some" | 1, "__prim_1_nat_str", ty_string>
+  | "host.rss_bytes" -> <"some" | 0, "__prim_1_any_nat", ty_nat>
+  | "host.env_get" -> <"some" | 1, "__prim_1_str_tree", ty_tree>
+  | "host.vault_keys" -> <"some" | 0, "__prim_1_any_list_str", ty_list ty_string>
+  | "tuna.compile" -> <"some" | 2, "__prim_2_str_str_tree", ty_tree>
+  | "jit.exec" -> <"some" | 1, "__prim_1_any_tree", ty_tree>
+  | _ -> <"none" |>
+
+-- Internal polymorphic combinators used by the checker to lower cons, patterns, and primitives.
+export def checker_internal_env = [
+  <"__list_cons", poly1 (fn2 ta (ty_list ta) (ty_list ta))>;
+  <"__list_head", poly1 (fn1 (ty_list ta) ta)>;
+  <"__list_tail", poly1 (fn1 (ty_list ta) (ty_list ta))>;
+  <"__tree_any", poly1 (fn1 ty_tree ta)>;
+  <"__prim_1_nat_nat", mono (fn1 ty_nat ty_nat)>;
+  <"__prim_2_nat_nat", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"__prim_1_nat_str", mono (fn1 ty_nat ty_string)>;
+  <"__prim_1_str_nat", mono (fn1 ty_string ty_nat)>;
+  <"__prim_2_str_nat_nat", mono (fn2 ty_string ty_nat ty_nat)>;
+  <"__prim_3_str_nat_nat_str", mono (fn3 ty_string ty_nat ty_nat ty_string)>;
+  <"__prim_2_str_str_str", mono (fn2 ty_string ty_string ty_string)>;
+  <"__prim_2_str_str_bool", mono (fn2 ty_string ty_string ty_bool)>;
+  <"__prim_2_str_str_nat", mono (fn2 ty_string ty_string ty_nat)>;
+  <"__prim_1_str_str", mono (fn1 ty_string ty_string)>;
+  <"__prim_1_str_tree", mono (fn1 ty_string ty_tree)>;
+  <"__prim_2_eq", poly1 (fn2 ta ta ty_bool)>;
+  <"__prim_1_any_nat", poly1 (fn1 ta ty_nat)>;
+  <"__prim_1_any_str", poly1 (fn1 ta ty_string)>;
+  <"__prim_3_step", poly2 (fn3 ty_nat ta tb ty_tree)>;
+  <"__prim_1_any_tree", poly1 (fn1 ta ty_tree)>;
+  <"__prim_2_any_any_tree", poly2 (fn2 ta tb ty_tree)>;
+  <"__prim_3_cas_root", poly1 (fn3 ty_string ta ty_string ty_bool)>;
+  <"__prim_2_str_nat_tree", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"__prim_2_any_nat_str", poly1 (fn2 ta ty_nat ty_string)>;
+  <"__prim_2_any_str_tree", poly1 (fn2 ta ty_string ty_tree)>;
+  <"__prim_2_str_str_tree", mono (fn2 ty_string ty_string ty_tree)>;
+  <"__prim_4_http", poly1 (fn4 ty_string ty_string ta ty_string ty_tree)>;
+  <"__prim_1_any_list_str", poly1 (fn1 ta (ty_list ty_string))>
+]
+
+spec core_pkg_sigs "Provides typed stdlib and primitive signatures for the native checker."
+  status implemented
+  caps []
+  accept "resolves core/std and core/json" =
+    (match core_pkg_sigs "core/std" with | <"some" | _> -> true | _ -> false)
+    && (match core_pkg_sigs "core/json" with | <"some" | _> -> true | _ -> false)
+  accept "resolves bitwise and bytes primitives" =
+    (match prim_sig "int.band" with | <"some" | 2, _, _> -> true | _ -> false)
+    && (match prim_sig "bytes.slice" with | <"some" | 3, _, _> -> true | _ -> false)

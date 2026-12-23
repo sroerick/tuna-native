@@ -1,0 +1,1283 @@
+-- The intermediate term constructors keep values opaque to abstraction.
+-- A stem is a constant. Fork tags distinguish variables, construction and application.
+
+def constant value = <value>
+def variable name = <<>, name>
+def apply_term f arg = <<true, true>, <f, arg>>
+
+def leaf_term = constant <>
+def id_term = constant (<< <>, <> >, <>>)
+def k_leaf_term = constant (<<>, <>>)
+
+def stem_term term =
+  match term with
+  | <value> -> constant (<value>)
+  | _ -> <true, term>
+
+def fork_term left right =
+  match <left, right> with
+  | <<a>, <b>> -> constant (<a, b>)
+  | _ -> <<true>, <left, right>>
+
+def keep term =
+  match term with
+  | <value> -> constant (<<>, value>)
+  | _ -> <<true>, <leaf_term, term>>
+
+def keep_stem term =
+  match term with
+  | <value> -> constant (<<>, <value>>)
+  | _ -> <<true>, <leaf_term, <true, term>>>
+
+def stem_k_leaf_term = stem_term k_leaf_term
+
+def abstract_stem term info =
+  match info with
+  | <false, <true, _>> -> <false, <true, keep term>>
+  | <free, <value, abs>> -> <free, <value, fork_term stem_k_leaf_term abs>>
+
+def abstract_fork_right free value right abs_left =
+  match right with
+  | <has_right, <right_value, abs_right>> ->
+      <free || has_right, <value && right_value, fork_term (stem_term abs_left) abs_right>>
+
+def abstract_fork left right term =
+  match left with
+  | <false, <true, _>> ->
+      (match right with
+       | <false, <true, _>> -> <false, <true, keep term>>
+       | _ ->
+           (match term with
+            | <<true>, <a, _>> -> abstract_fork_right false true right (keep_stem a)))
+  | <free, <value, abs>> ->
+      abstract_fork_right free value right (fork_term stem_k_leaf_term abs)
+
+def abstract_app left right =
+  match <left, right> with
+  | <<has_f, <_, abs_f>>, <has_arg, <_, abs_arg>>> ->
+      <has_f || has_arg, <false, fork_term (stem_term abs_f) abs_arg>>
+
+export def abstract name term =
+  let rec go t =
+    match t with
+    | <value> -> <false, <true, constant (<<>, value>)>>
+    | <<>, x> when x == name -> <true, <true, id_term>>
+    | <<>, _> -> <false, <true, keep t>>
+    | <true, a> -> abstract_stem t (go a)
+    | <<true>, <a, b>> -> abstract_fork (go a) (go b) t
+    | <<true, true>, <f, arg>> ->
+        let left = go f in
+        (match <left, arg> with
+         | <<false, <true, _>>, <<>, x>> when x == name -> <true, <false, f>>
+         | _ -> abstract_app left (go arg))
+    | _ -> <true, <false, t>>
+  in
+  match go term with
+  | <_, <_, result>> -> result
+
+def eval_stem result =
+  match result with
+  | <true, value> -> <true, <value>>
+  | err -> err
+
+def eval_binary eval combine left right =
+  match eval left with
+  | <true, a> ->
+      (match eval right with
+       | <true, b> -> combine a b
+       | err -> err)
+  | err -> err
+
+def build_fork a b = <true, <a, b>>
+
+def reduce_app f arg =
+  match prim("tree.step", 10000000, f, arg) with
+  | <true, result> -> <true, result>
+  | _ -> <false, "compile-time reduction failed">
+
+def rec eval_term term =
+  match term with
+  | <value> -> <true, value>
+  | <<>, name> -> <false, <"unbound_variable" | name>>
+  | <true, a> -> eval_stem (eval_term a)
+  | <<true>, <a, b>> -> eval_binary eval_term build_fork a b
+  | <<true, true>, <f, arg>> -> eval_binary eval_term reduce_app f arg
+  | <"unknown_primitive" | name> -> <false, <"unknown_primitive" | name>>
+  | _ -> <false, "invalid compiler term">
+
+export def compile_lambda name body = eval_term (abstract name body)
+
+def user_name name = <"user" | name>
+def user_var name = variable (user_name name)
+def temporary role depth = <"temporary" | role, depth>
+
+def thunk body = abstract #thunk body
+def ignore_one body = abstract #discard_one body
+def ignore_two body = ignore_one (abstract #discard_two body)
+
+def triage scrut on_leaf on_stem on_fork =
+  let cases = fork_term (fork_term on_leaf on_stem) on_fork in
+  apply_term (apply_term cases scrut) leaf_term
+
+def truth = constant true
+def force term = apply_term term leaf_term
+def negation term = triage term (thunk truth) (ignore_one (thunk leaf_term)) (ignore_two (thunk leaf_term))
+def conjunction a b = triage a (thunk leaf_term) (ignore_one (thunk b)) (ignore_two (thunk leaf_term))
+-- Share the right-hand side through one lazy binding.  Duplicating it into
+-- both fallback branches makes a right-associated chain of N ors build 2^N
+-- copies at compile time.
+def disjunction depth a b =
+  let shared = temporary #shared_rhs depth in
+  apply_term
+    (abstract shared
+       (triage a
+          (thunk (force (variable shared)))
+          (ignore_one (thunk truth))
+          (ignore_two (thunk (force (variable shared))))))
+    (thunk b)
+
+-- The compiler receives primitive values from TCVM's registry. A bare tree
+-- shaped like a primitive would otherwise reduce as a combinator inside tree.step.
+def rec primitive prims name =
+  match prims with
+  | <> -> <"unknown_primitive" | name>
+  | <<key, value>, rest> when key == name -> constant value
+  | <_, rest> -> primitive rest name
+
+def equality arg = prim("tree.eq", arg)
+
+def rec lookup name env =
+  match env with
+  | <> -> user_var name
+  | < <key, value>, tail > when key == name -> value
+  | <_, tail> -> lookup name tail
+
+def rec bind_parameters params env =
+  match params with
+  | <> -> env
+  | <name, rest> -> bind_parameters rest (< <name, user_var name>, env >)
+
+def rec lambda params body =
+  match params with
+  | <> -> body
+  | <name, rest> -> abstract (user_name name) (lambda rest body)
+
+def fixpoint =
+  let x = variable #fix_x in
+  let call = apply_term (apply_term x x) (variable #fix_arg) in
+  let body = apply_term (variable #fix_f) (abstract #fix_arg call) in
+  let inner = abstract #fix_x body in
+  abstract #fix_f (apply_term inner inner)
+
+def rec pattern_environment pat env =
+  match pat with
+  | <"var" | name> -> < <name, user_var name>, env >
+  | <"stem" | child> -> pattern_environment child env
+  | <"fork" | a, b> -> pattern_environment a (pattern_environment b env)
+  | _ -> env
+
+def match_literal scrut value pass fail =
+  let test = apply_term (constant equality) (fork_term scrut (constant value)) in
+  triage test fail (ignore_one (thunk pass)) (ignore_two (thunk leaf_term))
+
+def compile_pattern scrut pat pass fail =
+  let rec go key value pattern yes =
+    match pattern with
+    | <"var" | name> -> apply_term (abstract (user_name name) yes) value
+    | <"fork" | a, b> ->
+        let left = temporary #left key in
+        let right = temporary #right key in
+        let rhs = go right (variable right) b yes in
+        let lhs = go left (variable left) a rhs in
+        triage value fail (ignore_one fail) (abstract left (abstract right (thunk lhs)))
+    | <"literal" | literal> -> match_literal value literal yes fail
+    | <"int_lit" | literal> -> match_literal value literal yes fail
+    | <"wild" |> -> yes
+    | <"leaf" |> -> triage value (thunk yes) (ignore_one fail) (ignore_two fail)
+    | <"stem" | child> ->
+        let name = temporary #stem key in
+        let matched = go name (variable name) child yes in
+        triage value fail (abstract name (thunk matched)) (ignore_two fail)
+  in
+  go <> scrut pat pass
+
+def rec is_guaranteed_bool expr =
+  match expr with
+  | <"not" | _> -> true
+  | <"prim" | "tree.eq", _> -> true
+  | <"prim" | "bytes.eq", _> -> true
+  | <"and" | _, b> -> is_guaranteed_bool b
+  | <"or" | _, b> -> is_guaranteed_bool b
+  | _ -> false
+
+def rec has_name target names =
+  match names with
+  | <> -> false
+  | <n, rest> when n == target -> true
+  | <_, rest> -> has_name target rest
+
+def rec drop_name target names =
+  match names with
+  | <> -> <>
+  | <n, rest> when n == target -> drop_name target rest
+  | <n, rest> -> <n, drop_name target rest>
+
+def rec drop_names targets names =
+  match targets with
+  | <> -> names
+  | <n, rest> -> drop_names rest (drop_name n names)
+
+def rec drop_pat_names pat names =
+  match pat with
+  | <"var" | v> -> drop_name v names
+  | <"stem" | c> -> drop_pat_names c names
+  | <"fork" | a, b> -> drop_pat_names a (drop_pat_names b names)
+  | _ -> names
+
+def is_int_prim name =
+  name == "int.add" || name == "int.sub" || name == "int.mul"
+  || name == "int.div" || name == "int.mod" || name == "int.cmp"
+  || name == "int.band" || name == "int.bor" || name == "int.bxor"
+  || name == "int.bnot" || name == "int.shl" || name == "int.shr"
+  || name == "int.ashr" || name == "bytes.at" || name == "bytes.len"
+  || name == "bytes.find"
+
+def is_guaranteed_int int_env expr =
+  match expr with
+  | <"int_lit" | _> -> true
+  | <"var" | v> -> has_name v int_env
+  | <"prim" | name, _> -> is_int_prim name
+  | _ -> false
+
+def guarded_fast is_bool guard body fail =
+  match guard with
+  | <> -> body
+  | <term> ->
+      match is_bool with
+      | true -> triage term fail (ignore_one (thunk body)) (ignore_two (thunk leaf_term))
+      | false -> triage term fail (ignore_one (thunk body)) (ignore_two fail)
+
+def rec int_arm_list_len xs =
+  match xs with
+  | <> -> 0
+  | <_, rest> -> 1 + int_arm_list_len rest
+
+def rec int_arm_has_key key xs =
+  match xs with
+  | <> -> false
+  | <<k, _>, rest> when k == key -> true
+  | <_, rest> -> int_arm_has_key key rest
+
+def rec int_arm_insert entry xs =
+  match entry with
+  | <k, _> ->
+      (match xs with
+       | <> -> <entry, <>>
+       | <<hk, hb>, rest> ->
+           (match k < hk with
+            | true -> <entry, xs>
+            | false -> <<hk, hb>, int_arm_insert entry rest>))
+
+def rev_list values =
+  let rec go remaining acc =
+    match remaining with
+    | <> -> acc
+    | <head, rest> -> go rest (<head, acc>)
+  in
+  go values <>
+
+def rec int_arm_split n xs acc =
+  match xs with
+  | <h, rest> ->
+      (match n == 0 with
+       | true -> <rev_list acc, <h, rest>>
+       | false -> int_arm_split (n - 1) rest (<h, acc>))
+
+def collect_int_prefix arms =
+  let rec go rem seen sorted count =
+    match rem with
+    | << "arm" | <"int_lit" | k>, <>, body >, rest> ->
+        (match int_arm_has_key k seen with
+         | true -> go rest seen sorted count
+         | false -> go rest (< <k, body>, seen >) (int_arm_insert (<k, body>) sorted) (count + 1))
+    | _ -> <count, <sorted, rem>>
+  in
+  go arms <> <> 0
+
+def match_arms prims lower env int_env scrut_is_int name depth arms =
+  let build pat guard body next =
+    let fail = variable next in
+    let env2 = pattern_environment pat env in
+    let ienv2 = drop_pat_names pat int_env in
+    let on_ok = lower env2 ienv2 body in
+    match guard with
+    | <> -> compile_pattern (variable name) pat on_ok fail
+    | <expr> ->
+        let g_term = lower env2 ienv2 expr in
+        compile_pattern (variable name) pat (guarded_fast (is_guaranteed_bool expr) (<g_term>) on_ok fail) fail
+  in
+  let rec build_bst int_cmp_p fail_nm node_id entries =
+    let n = int_arm_list_len entries in
+    match n == 0 with
+    | true -> force (variable fail_nm)
+    | false ->
+        (match n == 1 with
+         | true ->
+             (match entries with
+              | <<k, b>, _> -> match_literal (variable name) k (lower env int_env b) (variable fail_nm))
+         | false ->
+             (match n == 2 with
+              | true ->
+                  (match entries with
+                   | <<k1, b1>, <<k2, b2>, _>> ->
+                       let second = match_literal (variable name) k2 (lower env int_env b2) (variable fail_nm) in
+                       match_literal (variable name) k1 (lower env int_env b1) (thunk second))
+              | false ->
+                  let mid = n / 2 in
+                  (match int_arm_split mid entries <> with
+                   | <left_e, <<mid_k, mid_b>, right_e>> ->
+                       let cmp_v = temporary #bst_cmp (<depth, node_id>) in
+                       let cmp_call = apply_term int_cmp_p (fork_term (variable name) (constant mid_k)) in
+                       let eq_test = apply_term (constant equality) (fork_term (variable cmp_v) (constant 0)) in
+                       let lt_test = apply_term (constant equality) (fork_term (variable cmp_v) (constant (-1))) in
+                       let on_mid = lower env int_env mid_b in
+                       let on_lt = build_bst int_cmp_p fail_nm (node_id * 2 + 1) left_e in
+                       let on_gt = build_bst int_cmp_p fail_nm (node_id * 2 + 2) right_e in
+                       let neq_b = triage lt_test (thunk on_gt) (ignore_one (thunk on_lt)) (ignore_two (thunk leaf_term)) in
+                       let cmp_b = triage eq_test (thunk neq_b) (ignore_one (thunk on_mid)) (ignore_two (thunk leaf_term)) in
+                       apply_term (abstract cmp_v cmp_b) cmp_call)))
+  in
+  let rec go remaining =
+    match remaining with
+    | <> -> constant <"err" | "match_failure">
+    | << "arm" | <"wild" |>, <>, body >, _> -> lower env int_env body
+    | << "arm" | <"var" | v>, <>, body >, _> ->
+        let ienv2 = match scrut_is_int with | true -> <v, int_env> | false -> drop_name v int_env in
+        lower (< <v, variable name>, env >) ienv2 body
+    | << "arm" | <"wild" |>, <g>, body >, rest> when is_guaranteed_bool g ->
+        triage (lower env int_env g) (thunk (go rest)) (ignore_one (thunk (lower env int_env body))) (ignore_two (thunk leaf_term))
+    | << "arm" | <"var" | v>, <g>, body >, rest> when is_guaranteed_bool g ->
+        let env2 = < <v, variable name>, env > in
+        let ienv2 = match scrut_is_int with | true -> <v, int_env> | false -> drop_name v int_env in
+        triage (lower env2 ienv2 g) (thunk (go rest)) (ignore_one (thunk (lower env2 ienv2 body))) (ignore_two (thunk leaf_term))
+    | << "arm" | <"literal" | lit>, <>, body >, rest> ->
+        match_literal (variable name) lit (lower env int_env body) (thunk (go rest))
+    | << "arm" | <"int_lit" | lit>, <>, body >, rest> ->
+        (match scrut_is_int with
+         | true ->
+             (match collect_int_prefix remaining with
+              | <count, <sorted, after>> when count >= 4 ->
+                  let int_cmp_p = primitive prims "int.cmp" in
+                  let fail_nm = temporary #bst_fail (<depth, name>) in
+                  let bst = build_bst int_cmp_p fail_nm 1 sorted in
+                  apply_term (abstract fail_nm bst) (thunk (go after))
+              | _ -> match_literal (variable name) lit (lower env int_env body) (thunk (go rest)))
+         | false -> match_literal (variable name) lit (lower env int_env body) (thunk (go rest)))
+    | << "arm" | pat, guard, body >, rest> ->
+        let next = temporary #next name in
+        let branch = build pat guard body next in
+        apply_term (abstract next branch) (thunk (go rest))
+  in
+  go arms
+
+def simple_binder pat =
+  match pat with
+  | <"wild" |> -> <true, #discard_pat>
+  | <"var" | v> -> <true, user_name v>
+  | _ -> <false, <>>
+
+def bool_arms_of arms =
+  match arms with
+  | << "arm" | <"stem" | <"leaf" |>>, <>, t_e >, << "arm" | <"leaf" |>, <>, f_e >, <>>> -> <true, <t_e, f_e>>
+  | << "arm" | <"leaf" |>, <>, f_e >, << "arm" | <"stem" | <"leaf" |>>, <>, t_e >, <>>> -> <true, <t_e, f_e>>
+  | _ -> <false, <>>
+
+def eq_var_lit expr =
+  match expr with
+  | <"prim" | "tree.eq", <"fork" | <"var" | v>, <"int_lit" | k>>> -> <true, <v, <"int_lit" | k>>>
+  | <"prim" | "tree.eq", <"fork" | <"int_lit" | k>, <"var" | v>>> -> <true, <v, <"int_lit" | k>>>
+  | <"prim" | "tree.eq", <"fork" | <"var" | v>, <"literal" | k>>> -> <true, <v, <"literal" | k>>>
+  | <"prim" | "tree.eq", <"fork" | <"literal" | k>, <"var" | v>>> -> <true, <v, <"literal" | k>>>
+  | _ -> <false, <>>
+
+def extract_eq_chain scrut arms =
+  match <eq_var_lit scrut, bool_arms_of arms> with
+  | <<true, <target_v, lit1>>, <true, <t1, f1>>> ->
+      let rec peel expr acc count =
+        match expr with
+        | <"match" | s2, a2> ->
+            (match <eq_var_lit s2, bool_arms_of a2> with
+             | <<true, <v2, lit2>>, <true, <t2, f2>>> when v2 == target_v ->
+                 peel f2 (< <"arm" | lit2, <>, t2>, acc >) (count + 1)
+             | _ -> <count, <acc, expr>>)
+        | _ -> <count, <acc, expr>>
+      in
+      (match peel f1 (< <"arm" | lit1, <>, t1>, <> >) 1 with
+       | <count, <rev_arms, default_e>> when count >= 2 ->
+           let default_arm = <"arm" | <"wild" |>, <>, default_e> in
+           let flat_arms = rev_list (<default_arm, rev_arms>) in
+           <true, << "var" | target_v >, flat_arms>>
+       | _ -> <false, <>>)
+  | _ -> <false, <>>
+
+def lower_match_fast lower env int_env scrut arms =
+  let match_fail = thunk (constant <"err" | "match_failure">) in
+  let bool_triage on_true on_false =
+    let sc = lower env int_env scrut in
+    let t_body = thunk (lower env int_env on_true) in
+    let f_body = thunk (lower env int_env on_false) in
+    match is_guaranteed_bool scrut with
+    | true -> triage sc f_body (ignore_one t_body) (ignore_two (thunk leaf_term))
+    | false ->
+        let sv = temporary #bstem 0 in
+        let on_stem = abstract sv (thunk (triage (variable sv) t_body (ignore_one match_fail) (ignore_two match_fail))) in
+        triage sc f_body on_stem (ignore_two match_fail)
+  in
+  let list_triage on_nil hp tp on_cons =
+    match <simple_binder hp, simple_binder tp> with
+    | <<true, h_nm>, <true, t_nm>> ->
+        let sc = lower env int_env scrut in
+        let nil_b = thunk (lower env int_env on_nil) in
+        let env2 = pattern_environment hp (pattern_environment tp env) in
+        let ienv2 = drop_pat_names hp (drop_pat_names tp int_env) in
+        let cons_b = abstract h_nm (abstract t_nm (thunk (lower env2 ienv2 on_cons))) in
+        <true, triage sc nil_b (ignore_one match_fail) cons_b>
+    | _ -> <false, <>>
+  in
+  let fork_wild_triage hp tp on_fork on_other =
+    match <simple_binder hp, simple_binder tp> with
+    | <<true, h_nm>, <true, t_nm>> ->
+        (match on_other with
+         | <"literal" | v> ->
+             let sc = lower env int_env scrut in
+             let oth_b = thunk (constant v) in
+             let env2 = pattern_environment hp (pattern_environment tp env) in
+             let ienv2 = drop_pat_names hp (drop_pat_names tp int_env) in
+             let fork_b = abstract h_nm (abstract t_nm (thunk (lower env2 ienv2 on_fork))) in
+             <true, triage sc oth_b (ignore_one oth_b) fork_b>
+         | <"int_lit" | v> ->
+             let sc = lower env int_env scrut in
+             let oth_b = thunk (constant v) in
+             let env2 = pattern_environment hp (pattern_environment tp env) in
+             let ienv2 = drop_pat_names hp (drop_pat_names tp int_env) in
+             let fork_b = abstract h_nm (abstract t_nm (thunk (lower env2 ienv2 on_fork))) in
+             <true, triage sc oth_b (ignore_one oth_b) fork_b>
+         | _ -> <false, <>>)
+    | _ -> <false, <>>
+  in
+  match arms with
+  | << "arm" | <"stem" | <"leaf" |>>, <>, t_e >, << "arm" | <"leaf" |>, <>, f_e >, <>>> ->
+      <true, bool_triage t_e f_e>
+  | << "arm" | <"leaf" |>, <>, f_e >, << "arm" | <"stem" | <"leaf" |>>, <>, t_e >, <>>> ->
+      <true, bool_triage t_e f_e>
+  | << "arm" | <"leaf" |>, <>, nil_e >, << "arm" | <"fork" | hp, tp>, <>, cons_e >, <>>> ->
+      list_triage nil_e hp tp cons_e
+  | << "arm" | <"fork" | hp, tp>, <>, cons_e >, << "arm" | <"leaf" |>, <>, nil_e >, <>>> ->
+      list_triage nil_e hp tp cons_e
+  | << "arm" | <"fork" | hp, tp>, <>, fork_e >, << "arm" | <"wild" |>, <>, oth_e >, <>>> ->
+      fork_wild_triage hp tp fork_e oth_e
+  | _ -> <false, <>>
+
+def rec lower_match prims lower env int_env depth args =
+  match args with
+  | <scrut, arms> ->
+      (match extract_eq_chain scrut arms with
+       | <true, flat_args> -> lower_match prims lower env int_env depth flat_args
+       | _ ->
+           (match lower_match_fast lower env int_env scrut arms with
+            | <true, fast_term> -> fast_term
+            | _ ->
+                let scrut_is_int = is_guaranteed_int int_env scrut in
+                (match scrut with
+                 | <"var" | v> ->
+                     (match lookup v env with
+                      | <<>, existing_name> ->
+                          match_arms prims lower env int_env scrut_is_int existing_name depth arms
+                      | sc_val ->
+                          let name = temporary #scrutinee depth in
+                          apply_term (abstract name (match_arms prims lower env int_env scrut_is_int name depth arms)) sc_val)
+                 | _ ->
+                     let name = temporary #scrutinee depth in
+                     apply_term (abstract name (match_arms prims lower env int_env scrut_is_int name depth arms)) (lower env int_env scrut))))
+
+def lower_expr prims env expr =
+  let compound lower same scope int_env depth node =
+    match node with
+    | <"app" | f, arg> -> apply_term (same f) (same arg)
+    | <"fork" | a, b> -> fork_term (same a) (same b)
+    | <"match" | scrut, arms> -> lower_match prims lower scope int_env depth (<scrut, arms>)
+    | <"fn" | params, body> -> lambda params (lower (bind_parameters params scope) (drop_names params int_env) body)
+    | <"prim" | name, arg> -> apply_term (primitive prims name) (same arg)
+    | <"let" | name, value, body> ->
+        let inner = < <name, user_var name>, scope > in
+        let ienv2 =
+          match is_guaranteed_int int_env value with
+          | true -> <name, int_env>
+          | false -> drop_name name int_env
+        in
+        apply_term (abstract (user_name name) (lower inner ienv2 body)) (same value)
+    | <"or" | a, b> ->
+        (match is_guaranteed_bool a with
+         | true -> triage (same a) (thunk (same b)) (ignore_one (thunk truth)) (ignore_two (thunk leaf_term))
+         | false -> disjunction depth (same a) (same b))
+    | <"rec" | name, body> ->
+        let inner = < <name, user_var name>, scope > in
+        apply_term fixpoint (abstract (user_name name) (lower inner (drop_name name int_env) body))
+    | <"and" | a, b> -> conjunction (same a) (same b)
+    | <"stem" | a> -> stem_term (same a)
+    | <"not" | term> -> negation (same term)
+    | _ -> <"invalid_ast" | node>
+  in
+  let rec go scope int_env depth node =
+    match node with
+    | <"literal" | value> -> constant value
+    | <"int_lit" | value> -> constant value
+    | <"var" | name> -> lookup name scope
+    | _ ->
+        let lower inner ienv child = go inner ienv (depth + 1) child in
+        let same child = go scope int_env depth child in
+        compound lower same scope int_env depth node
+  in
+  go env <> 0 expr
+
+def compile_definitions prims env defs =
+  let rec go remaining env =
+    match remaining with
+    | <> -> <true, <>>
+    | <<name, body>, rest> ->
+        (match eval_term (lower_expr prims env body) with
+         | <true, value> ->
+             let next = < <name, constant value>, env > in
+             (match go rest next with
+              | <true, compiled> -> <true, <<name, value>, compiled>>
+              | err -> err)
+         | <false, message> -> <false, <"definition" | name, message>>)
+  in
+  go defs env
+
+export def compile_ast prims defs = compile_definitions prims <> defs
+
+def rec term_environment values =
+  match values with
+  | <> -> <>
+  | <<name, value>, rest> -> <<name, constant value>, term_environment rest>
+
+export def compile_with_env prims values defs =
+  compile_definitions prims (term_environment values) defs
+
+export def compile_accept prims values expr =
+  eval_term (thunk (lower_expr prims (term_environment values) expr))
+
+def byte source index = prim("bytes.at", source, index)
+def slice source index length = prim("bytes.slice", source, index, length)
+
+def digit c = c >= 48 && c <= 57
+def lower_letter c = c >= 97 && c <= 122
+def letter c = lower_letter c || (c >= 65 && c <= 90) || c == 95
+def word_byte c = letter c || digit c || c == 39 || c == 46
+def keyword_byte c = lower_letter c || digit c || c == 95 || c == 46 || c == 45
+def before_newline c = c >= 0 && c != 10
+
+def scan_bytes source pred index =
+  let rec go i =
+    match pred (byte source i) with
+    | true -> go (i + 1)
+    | false -> i
+  in
+  go index
+
+def reverse values =
+  let rec go remaining acc =
+    match remaining with
+    | <> -> acc
+    | <head, rest> -> go rest (<head, acc>)
+  in
+  go values (<>)
+
+def token value next = <"token" | value, next>
+
+def punctuation source index =
+  let pair = slice source index 2 in
+  let pair_table = "\n->\n|>\n::\n==\n!=\n<=\n>=\n&&\n||\n++" in
+  let is_pair =
+    prim("bytes.len", pair) == 2
+    && prim("bytes.find", pair, "\n") < 0
+    && prim("bytes.find", pair_table, pair) >= 0
+  in
+  match is_pair with
+  | true -> token pair (index + 2)
+  | false ->
+      let single = slice source index 1 in
+      match prim("bytes.find", "()[]{}<>,;|=+-*/%?.", single) >= 0 with
+      | true -> token single (index + 1)
+      | false -> <false, <"unexpected_byte" | index, single>>
+
+def hex_digit c =
+  match c >= 48 && c <= 57 with
+  | true -> c - 48
+  | false ->
+      match c >= 97 && c <= 102 with
+      | true -> c - 87
+      | false ->
+          match c >= 65 && c <= 70 with
+          | true -> c - 55
+          | false -> -1
+
+def byte_of_int n =
+  let b = n % 256 in
+  match b % 2 == 0 with
+  | true -> [b / 2]
+  | false -> [0 - (b + 1) / 2]
+
+def escape_byte c =
+  match c with
+  | 34 -> <true, "\"">
+  | 92 -> <true, "\\">
+  | 110 -> <true, "\n">
+  | 114 -> <true, "\r">
+  | 116 -> <true, "\t">
+  | _ -> <false, "invalid string escape">
+
+def string_token source index =
+  let rec go i acc =
+    match byte source i with
+    | -1 -> <false, <"unclosed_string" | index>>
+    | 34 -> token <"bytes" | acc> (i + 1)
+    | 92 ->
+        (match byte source (i + 1) with
+         | 120 ->
+             let hi = hex_digit (byte source (i + 2)) in
+             let lo = hex_digit (byte source (i + 3)) in
+             (match hi >= 0 && lo >= 0 with
+              | true -> go (i + 4) (acc ++ byte_of_int (hi * 16 + lo))
+              | false -> <false, "invalid hex escape">)
+         | next_c ->
+             (match escape_byte next_c with
+              | <true, escaped> -> go (i + 2) (acc ++ escaped)
+              | err -> err))
+    | _ -> go (i + 1) (acc ++ slice source i 1)
+  in
+  go index ""
+
+def word_token source index =
+  let next = scan_bytes source word_byte index in
+  let word = slice source index (next - index) in
+  let reserved = " def rec export import let in fn match with when not prim spec accept true false if then else " in
+  match prim("bytes.find", reserved, " " ++ word ++ " ") >= 0 with
+  | true -> token word next
+  | false -> token <"id" | word> next
+
+def number_token source index =
+  let next = scan_bytes source digit index in
+  match prim("bytes.to_int", slice source index (next - index)) with
+  | <true, value> -> token <"number" | value> next
+  | _ -> <false, <"integer_out_of_range" | index>>
+
+def keyword_token source index =
+  match lower_letter (byte source index) with
+  | true ->
+      let next = scan_bytes source keyword_byte index in
+      token <"keyword" | slice source index (next - index)> next
+  | false -> <false, <"invalid_keyword" | index>>
+
+def next_token source index c =
+  match c with
+  | _ when letter c -> word_token source index
+  | _ when digit c -> number_token source index
+  | 34 -> string_token source (index + 1)
+  | 35 -> keyword_token source (index + 1)
+  | _ -> punctuation source index
+
+def lex_bytes source =
+  let rec go i acc =
+    match byte source i with
+    | -1 -> <true, reverse acc>
+    | c when c == 32 || c == 9 || c == 10 || c == 13 -> go (i + 1) acc
+    | 45 when byte source (i + 1) == 45 ->
+        go (scan_bytes source before_newline (i + 2)) acc
+    | c ->
+        (match next_token source i c with
+         | <"token" | value, next> -> go next (<value, acc>)
+         | err -> err)
+  in
+  go 0 (<>)
+
+export def lex source = lex_bytes (prim("bytes.concat", "", source))
+
+def parsed value rest = <"parsed" | value, rest>
+def parse_error message = <false, <"syntax" | message>>
+def ast_literal value = <"literal" | value>
+def ast_fork a b = <"fork" | a, b>
+def ast_apply f arg = <"app" | f, arg>
+
+def finish value closing tokens =
+  match tokens with
+  | <symbol, rest> when symbol == closing -> parsed value rest
+  | _ -> parse_error <"expected" | closing>
+
+def parse_items parse mode separators tokens =
+  match separators with
+  | <separator, closing> ->
+      let step go item token rest acc =
+        match token == separator with
+        | true -> go rest (<item, acc>)
+        | false ->
+            (match token == closing with
+             | true -> parsed (reverse (<item, acc>)) rest
+             | false -> parse_error "expected separator or closing token")
+      in
+      let rec go input acc =
+        match input with
+        | <token, rest> when token == closing -> parsed (reverse acc) rest
+        | _ ->
+            (match parse mode 0 input with
+             | <"parsed" | item, <token, rest>> -> step go item token rest acc
+             | <"parsed" | _, <>> -> parse_error "missing closing token"
+             | err -> err)
+      in
+      go tokens (<>)
+  | _ -> parse_error "invalid separators"
+
+def rec ast_list items tail =
+  match items with
+  | <> -> tail
+  | <head, rest> -> ast_fork head (ast_list rest tail)
+
+def tree_leaf mode =
+  match mode with
+  | #pattern -> <"leaf" |>
+  | _ -> ast_literal <>
+
+def rec ast_fork_right items =
+  match items with
+  | <last, <>> -> last
+  | <head, tail> -> ast_fork head (ast_fork_right tail)
+  | _ -> ast_literal <>
+
+def rec tree_fork_tail parse mode acc input =
+  match input with
+  | <">", rest> -> parsed (ast_fork_right (reverse acc)) rest
+  | <",", rest> ->
+      (match parse mode 0 rest with
+       | <"parsed" | item, tail> -> tree_fork_tail parse mode (<item, acc>) tail
+       | err -> err)
+  | _ -> parse_error "expected ',' or '>' in tree"
+
+def tree_body parse mode first input =
+  match input with
+  | <">", rest> -> parsed <"stem" | first> rest
+  | <",", rest> -> tree_fork_tail parse mode (<first, <>>) (<",", rest>)
+  | _ -> parse_error "expected ',' or '>' in tree"
+
+def tree_body_mode mode =
+  match mode with
+  | #pattern -> #pattern
+  | _ -> #angle
+
+def tree_literal parse mode tokens =
+  let general tokens =
+    let body_mode = tree_body_mode mode in
+    match parse body_mode 0 tokens with
+    | <"parsed" | first, rest> -> tree_body parse body_mode first rest
+    | err -> err
+  in
+  let tagged tag tokens rest =
+    match rest with
+    | <"|>", tail> -> parsed (ast_fork (ast_literal tag) (tree_leaf mode)) tail
+    | <"|", tail> ->
+        let leaf = tree_leaf mode in
+        let body_mode = tree_body_mode mode in
+        (match parse_items parse body_mode (<",", ">">) tail with
+         | <"parsed" | items, tail> ->
+             parsed (ast_fork (ast_literal tag) (ast_list items leaf)) tail
+         | err -> err)
+    | _ -> general tokens
+  in
+  match tokens with
+  | <">", rest> -> parsed (tree_leaf mode) rest
+  | << "bytes" | tag >, rest> -> tagged tag tokens rest
+  | _ -> general tokens
+
+def rec prim_arg items =
+  match items with
+  | <> -> ast_literal <>
+  | <item, <>> -> item
+  | <head, tail> -> ast_fork head (prim_arg tail)
+
+def primitive_call parse mode tokens =
+  let named name tail =
+    match tail with
+    | <")", after> -> parsed <"prim" | name, ast_literal <>> after
+    | <",", after> ->
+        (match parse_items parse mode (<",", ")">) after with
+         | <"parsed" | items, rest> -> parsed <"prim" | name, prim_arg items> rest
+         | err -> err)
+    | _ -> parse_error "expected a primitive name and arguments"
+  in
+  match tokens with
+  | <"(", rest> ->
+      (match rest with
+       | << "bytes" | name >, tail> -> named name tail
+       | _ -> parse_error "expected a primitive name and arguments")
+  | _ -> parse_error "expected a primitive name and arguments"
+
+def parameters closing tokens =
+  let rec go remaining acc =
+    match remaining with
+    | <token, rest> when token == closing -> parsed (reverse acc) rest
+    | << "id" | name >, rest> -> go rest (<name, acc>)
+    | _ -> parse_error <"expected_parameter_or" | closing>
+  in
+  go tokens (<>)
+
+def ast_fn params body =
+  match params with
+  | <> -> body
+  | _ -> <"fn" | params, body>
+
+def parse_function_body parse mode params tokens =
+  match params with
+  | <> -> parse_error "expected function parameter"
+  | _ ->
+      (match parse mode 0 tokens with
+       | <"parsed" | body, tail> -> parsed (ast_fn params body) tail
+       | err -> err)
+
+def parse_function parse mode tokens =
+  match parameters "->" tokens with
+  | <"parsed" | params, rest> -> parse_function_body parse mode params rest
+  | err -> err
+
+def binding_value flag name params body =
+  let value = ast_fn params body in
+  match flag with
+  | true -> <"rec" | name, value>
+  | false -> value
+
+def let_body parse mode binding value tokens =
+  match tokens with
+  | <"in", rest> ->
+      (match parse mode 0 rest with
+       | <"parsed" | body, tail> -> parsed <"let" | binding, value, body> tail
+       | err -> err)
+  | _ -> parse_error "expected 'in'"
+
+def let_binding_body parse mode flag name params tokens =
+  match parse mode 0 tokens with
+  | <"parsed" | value, remaining> ->
+      let rhs = binding_value flag name params value in
+      let_body parse mode name rhs remaining
+  | err -> err
+
+def let_try_body parse mode pat value tokens =
+  match tokens with
+  | <"in", rest> ->
+      (match parse mode 0 rest with
+       | <"parsed" | body, tail> ->
+           let ok_pat = ast_fork (ast_literal "ok") (ast_fork pat (<"leaf" |>)) in
+           let err_arm = <"arm" | <"var" | "__letq_err">, <>, <"var" | "__letq_err">> in
+           let ok_arm = <"arm" | ok_pat, <>, body> in
+           parsed <"match" | value, <ok_arm, <err_arm, <>>>> tail
+       | err -> err)
+  | _ -> parse_error "expected 'in'"
+
+def let_try parse mode tokens =
+  match parse #pattern 0 tokens with
+  | <"parsed" | pat, <"=", rest>> ->
+      (match parse mode 0 rest with
+       | <"parsed" | value, tail> -> let_try_body parse mode pat value tail
+       | err -> err)
+  | <"parsed" | _, _> -> parse_error "expected '=' after pattern in 'let?'"
+  | err -> err
+
+def let_pat_body parse mode pat value tokens =
+  match tokens with
+  | <"in", rest> ->
+      (match parse mode 0 rest with
+       | <"parsed" | body, tail> ->
+           let arm = <"arm" | pat, <>, body> in
+           parsed <"match" | value, <arm, <>>> tail
+       | err -> err)
+  | _ -> parse_error "expected 'in'"
+
+def let_pat parse mode tokens =
+  match parse #pattern 0 tokens with
+  | <"parsed" | pat, <"=", rest>> ->
+      (match parse mode 0 rest with
+       | <"parsed" | value, tail> -> let_pat_body parse mode pat value tail
+       | err -> err)
+  | <"parsed" | _, _> -> parse_error "expected '=' after pattern in 'let'"
+  | err -> err
+
+def let_binding parse mode flag tokens =
+  match flag with
+  | true ->
+      (match tokens with
+       | << "id" | name >, rest> ->
+           (match parameters "=" rest with
+            | <"parsed" | params, tail> -> let_binding_body parse mode flag name params tail
+            | err -> err)
+       | _ -> parse_error "expected binding name")
+  | false ->
+      (match tokens with
+       | << "id" | _ >, <"::", _>> -> let_pat parse mode tokens
+       | << "id" | name >, rest> ->
+           (match parameters "=" rest with
+            | <"parsed" | params, tail> -> let_binding_body parse mode flag name params tail
+            | err -> err)
+       | _ -> let_pat parse mode tokens)
+
+def match_guard parse mode tokens =
+  match tokens with
+  | <"when", rest> ->
+      (match parse mode 0 rest with
+       | <"parsed" | guard, tail> -> parsed (<guard>) tail
+       | err -> err)
+  | _ -> parsed <> tokens
+
+def match_arm_body parse mode pat guard tokens =
+  match parse mode 0 tokens with
+  | <"parsed" | body, tail> -> parsed <"arm" | pat, guard, body> tail
+  | err -> err
+
+def match_arm parse mode pat tokens =
+  match match_guard parse mode tokens with
+  | <"parsed" | guard, <"->", rest>> -> match_arm_body parse mode pat guard rest
+  | <"parsed" | _, _> -> parse_error "expected '->' in match arm"
+  | err -> err
+
+def rec prepend_or_arms pats guard body acc =
+  match pats with
+  | <> -> acc
+  | <pat, rest> -> prepend_or_arms rest guard body (< <"arm" | pat, guard, body>, acc >)
+
+def parse_or_patterns parse pat1 tokens =
+  let rec go rem acc =
+    match rem with
+    | <"|", rest> ->
+        (match parse #pattern 0 rest with
+         | <"parsed" | p, tail> -> go tail (<p, acc>)
+         | err -> err)
+    | _ -> parsed (reverse acc) rem
+  in
+  go tokens (<pat1, <>>)
+
+def match_arms_source parse mode tokens =
+  let step go pats tail acc =
+    match match_guard parse mode tail with
+    | <"parsed" | guard, <"->", rest>> ->
+        (match parse mode 0 rest with
+         | <"parsed" | body, next> -> go next (prepend_or_arms pats guard body acc)
+         | err -> err)
+    | <"parsed" | _, _> -> parse_error "expected '->' in match arm"
+    | err -> err
+  in
+  let rec go remaining acc =
+    match remaining with
+    | <"|", rest> ->
+        (match parse #pattern 0 rest with
+         | <"parsed" | pat, tail> ->
+             (match parse_or_patterns parse pat tail with
+              | <"parsed" | pats, after_pats> -> step go pats after_pats acc
+              | err -> err)
+         | err -> err)
+    | _ ->
+        (match acc with
+         | <> -> parse_error "expected a match arm"
+         | _ -> parsed (reverse acc) remaining)
+  in
+  go tokens (<>)
+
+def parse_cond_arms parse mode tokens =
+  let rec go remaining acc =
+    match remaining with
+    | <"|", < <"id" | "_">, <"->", rest> >> ->
+        (match parse mode 0 rest with
+         | <"parsed" | body, tail> -> go tail (< <"arm" | <"wild" |>, <>, body>, acc >)
+         | err -> err)
+    | <"|", rest> ->
+        (match parse mode 0 rest with
+         | <"parsed" | guard, <"->", after_arrow>> ->
+             (match parse mode 0 after_arrow with
+              | <"parsed" | body, tail> -> go tail (< <"arm" | <"wild" |>, <guard>, body>, acc >)
+              | err -> err)
+         | <"parsed" | _, _> -> parse_error "expected '->' in cond arm"
+         | err -> err)
+    | _ ->
+        (match acc with
+         | <> -> parse_error "expected a cond arm"
+         | _ -> parsed <"match" | ast_literal <>, reverse acc> remaining)
+  in
+  go tokens (<>)
+
+def parse_if_expr parse mode tokens =
+  match parse mode 0 tokens with
+  | <"parsed" | cond_e, <"then", r1>> ->
+      (match parse mode 0 r1 with
+       | <"parsed" | then_e, <"else", r2>> ->
+           (match parse mode 0 r2 with
+            | <"parsed" | else_e, tail> ->
+                let t_arm = <"arm" | <"stem" | <"leaf" |>>, <>, then_e> in
+                let f_arm = <"arm" | <"leaf" |>, <>, else_e> in
+                parsed <"match" | cond_e, <t_arm, <f_arm, <>>>> tail
+            | err -> err)
+       | <"parsed" | _, _> -> parse_error "expected 'else' in if expression"
+       | err -> err)
+  | <"parsed" | _, _> -> parse_error "expected 'then' in if expression"
+  | err -> err
+
+def parse_match_arms parse mode scrut tokens =
+  match match_arms_source parse mode tokens with
+  | <"parsed" | arms, tail> -> parsed <"match" | scrut, arms> tail
+  | err -> err
+
+def parse_match_source parse mode tokens =
+  match parse mode 0 tokens with
+  | <"parsed" | scrut, <"with", rest>> -> parse_match_arms parse mode scrut rest
+  | <"parsed" | _, _> -> parse_error "expected 'with'"
+  | err -> err
+
+def parse_negative parse mode tokens =
+  match tokens with
+  | << "number" | n >, rest> -> parsed <"int_lit" | 0 - n> rest
+  | _ when mode == #pattern -> parse_error "expected integer after '-'"
+  | _ ->
+      (match parse mode 9 tokens with
+       | <"parsed" | value, rest> -> parsed <"prim" | "int.sub", ast_fork (ast_literal 0) value> rest
+       | err -> err)
+
+def parse_prefix_keyword parse mode tokens =
+  match tokens with
+  | <"match", rest> -> parse_match_source parse mode rest
+  | <"if", rest> -> parse_if_expr parse mode rest
+  | <"let", <"?", rest>> -> let_try parse mode rest
+  | <"let", <"rec", rest>> -> let_binding parse mode true rest
+  | <"let", rest> -> let_binding parse mode false rest
+  | <"not", rest> ->
+      (match parse mode 9 rest with
+       | <"parsed" | expr, tail> -> parsed <"not" | expr> tail
+       | err -> err)
+  | <"fn", rest> -> parse_function parse mode rest
+  | <"prim", rest> -> primitive_call parse mode rest
+  | _ -> parse_error "expected an expression"
+
+def parse_record parse mode tokens =
+  let rec go input acc =
+    match input with
+    | <"}", rest> -> parsed (ast_list (reverse acc) (tree_leaf mode)) rest
+    | << "id" | key >, <"=", rest>> ->
+        (match parse mode 0 rest with
+         | <"parsed" | value, <";", tail>> ->
+             go tail (<ast_fork (ast_literal key) value, acc>)
+         | <"parsed" | value, <"}", tail>> ->
+             parsed (ast_list (reverse (<ast_fork (ast_literal key) value, acc>)) (tree_leaf mode)) tail
+         | <"parsed" | _, _> -> parse_error "expected ';' or '}' in record literal"
+         | err -> err)
+    | _ -> parse_error "expected field name and '=' in record literal"
+  in
+  go tokens (<>)
+
+def ast_field_get lhs field =
+  let inner_arm1 = <"arm" | ast_fork (ast_literal field) (<"var" | "__rv">), <>, <"var" | "__rv">> in
+  let inner_arm2 = <"arm" | <"wild" |>, <>, ast_apply (<"var" | "__rec_get">) (<"var" | "__rt">)> in
+  let inner_match = <"match" | <"var" | "__rh">, <inner_arm1, <inner_arm2, <>>>> in
+  let outer_arm1 = <"arm" | ast_fork (<"var" | "__rh">) (<"var" | "__rt">), <>, inner_match> in
+  let outer_arm2 = <"arm" | <"wild" |>, <>, ast_literal <>> in
+  let body = <"match" | <"var" | "__rk">, <outer_arm1, <outer_arm2, <>>>> in
+  let rec_fn = <"rec" | "__rec_get", ast_fn (<"__rk", <>>) body> in
+  ast_apply rec_fn lhs
+
+def rec ast_dotted_fields lhs rest =
+  let dot = prim("bytes.find", rest, ".") in
+  match dot < 0 with
+  | true -> ast_field_get lhs rest
+  | false ->
+      let head = slice rest 0 dot in
+      let tail = slice rest (dot + 1) (prim("bytes.len", rest) - dot - 1) in
+      ast_dotted_fields (ast_field_get lhs head) tail
+
+def ast_ident name =
+  let dot = prim("bytes.find", name, ".") in
+  match dot < 0 with
+  | true -> <"var" | name>
+  | false ->
+      let base = slice name 0 dot in
+      let rest = slice name (dot + 1) (prim("bytes.len", name) - dot - 1) in
+      ast_dotted_fields (<"var" | base>) rest
+
+def parse_prefix_compound parse mode tokens =
+  match tokens with
+  | <"(", rest> ->
+      (match parse mode 0 rest with
+       | <"parsed" | expr, tail> -> finish expr ")" tail
+       | err -> err)
+  | <"<", rest> -> tree_literal parse mode rest
+  | <"[", rest> ->
+      (match parse_items parse mode (<";", "]">) rest with
+       | <"parsed" | items, tail> -> parsed (ast_list items (tree_leaf mode)) tail
+       | err -> err)
+  | <"{", rest> when mode != #pattern -> parse_record parse mode rest
+  | <"-", rest> -> parse_negative parse mode rest
+  | <"false", rest> -> parsed (tree_leaf mode) rest
+  | _ when mode == #pattern -> parse_error "expected a pattern"
+  | _ -> parse_prefix_keyword parse mode tokens
+
+def parse_prefix parse mode tokens =
+  match tokens with
+  | << "id" | "_" >, rest> when mode == #pattern -> parsed <"wild" |> rest
+  | << "id" | name >, rest> when mode == #pattern -> parsed <"var" | name> rest
+  | << "id" | "cond" >, <"|", _>> ->
+      (match tokens with
+       | <_, rest> -> parse_cond_arms parse mode rest)
+  | << "id" | name >, rest> -> parsed (ast_ident name) rest
+  | << "number" | n >, rest> -> parsed <"int_lit" | n> rest
+  | << "bytes" | s >, rest> -> parsed (ast_literal s) rest
+  | << "keyword" | s >, rest> -> parsed (ast_literal s) rest
+  | <"true", rest> when mode == #pattern -> parsed <"stem" | <"leaf" |>> rest
+  | <"true", rest> -> parsed (ast_literal true) rest
+  | _ -> parse_prefix_compound parse mode tokens
+
+def infix_priority mode symbol =
+  match symbol with
+  | "::" -> <"operator" | 5, 5>
+  | _ when mode == #pattern -> <>
+  | "==" -> <"operator" | 4, 5>
+  | "+" -> <"operator" | 6, 7>
+  | "||" -> <"operator" | 2, 2>
+  | "&&" -> <"operator" | 3, 3>
+  | "-" -> <"operator" | 6, 7>
+  | "<" -> <"operator" | 4, 5>
+  | ">" when mode == #expr -> <"operator" | 4, 5>
+  | "<=" -> <"operator" | 4, 5>
+  | ">=" -> <"operator" | 4, 5>
+  | "!=" -> <"operator" | 4, 5>
+  | "|>" -> <"operator" | 1, 2>
+  | "++" -> <"operator" | 6, 7>
+  | "*" -> <"operator" | 7, 8>
+  | "/" -> <"operator" | 7, 8>
+  | "%" -> <"operator" | 7, 8>
+  | _ -> <>
+
+def comparison args expected =
+  let cmp = <"prim" | "int.cmp", args> in
+  <"prim" | "tree.eq", ast_fork cmp (ast_literal expected)>
+
+def ast_infix symbol a b =
+  let args = ast_fork a b in
+  match symbol with
+  | "==" -> <"prim" | "tree.eq", args>
+  | "+" -> <"prim" | "int.add", args>
+  | "||" -> <"or" | a, b>
+  | "&&" -> <"and" | a, b>
+  | "-" -> <"prim" | "int.sub", args>
+  | "::" -> args
+  | "<" -> comparison args (-1)
+  | ">" -> comparison args 1
+  | "<=" -> <"not" | comparison args 1>
+  | ">=" -> <"not" | comparison args (-1)>
+  | "!=" -> <"not" | <"prim" | "tree.eq", args>>
+  | "|>" -> ast_apply b a
+  | "++" -> <"prim" | "bytes.concat", args>
+  | "*" -> <"prim" | "int.mul", args>
+  | "/" -> <"prim" | "int.div", args>
+  | "%" -> <"prim" | "int.mod", args>
+
+def application_start tokens =
+  match tokens with
+  | << "id" | _ >, _> -> true
+  | << "number" | _ >, _> -> true
+  | << "bytes" | _ >, _> -> true
+  | << "keyword" | _ >, _> -> true
+  | <"true", _> -> true
+  | <"false", _> -> true
+  | <"(", _> -> true
+  | <"[", _> -> true
+  | <"{", _> -> true
+  | <"prim", _> -> true
+  | <"<", rest> ->
+      (match rest with
+       | <">", _> -> true
+       | << "bytes" | _ >, <bar, _>> -> bar == "|" || bar == "|>"
+       | _ -> false)
+  | _ -> false
+
+def parse_tail parse mode minimum input =
+  let rec go lhs tokens =
+    match tokens with
+    | <".", << "id" | field >, rest>> when mode != #pattern ->
+        go (ast_dotted_fields lhs field) rest
+    | <operator, rest> ->
+        (match mode != #pattern && minimum <= 9 && application_start tokens with
+         | true ->
+             (match parse mode 10 tokens with
+              | <"parsed" | rhs, tail> -> go (ast_apply lhs rhs) tail
+              | err -> err)
+         | false ->
+             (match infix_priority mode operator with
+              | <"operator" | left, right> when left >= minimum ->
+                  (match parse mode right rest with
+                   | <"parsed" | rhs, tail> -> go (ast_infix operator lhs rhs) tail
+                   | err -> err)
+              | _ -> parsed lhs tokens))
+    | _ -> parsed lhs tokens
+  in
+  match input with
+  | <"parsed" | lhs, tokens> -> go lhs tokens
+  | _ -> input
+
+export def rec parse_expression mode minimum tokens =
+  parse_tail parse_expression mode minimum (parse_prefix parse_expression mode tokens)
+
+def parse_definition_body flag name params tokens =
+  match parse_expression #expr 0 tokens with
+  | <"parsed" | body, remaining> ->
+      parsed (<name, binding_value flag name params body>) remaining
+  | err -> err
+
+def parse_definition flag tokens =
+  match tokens with
+  | << "id" | name >, rest> ->
+      (match parameters "=" rest with
+       | <"parsed" | params, tail> -> parse_definition_body flag name params tail
+       | err -> err)
+  | _ -> parse_error "expected definition name"
+
+export def definition_tokens tokens =
+  match tokens with
+  | <"def", <"rec", rest>> -> parse_definition true rest
+  | <"def", rest> -> parse_definition false rest
+  | <"export", <"def", <"rec", rest>>> -> parse_definition true rest
+  | <"export", <"def", rest>> -> parse_definition false rest
+  | _ -> parse_error "expected a definition"
+
+def parse_module tokens =
+  let rec go input acc =
+    match input with
+    | <> -> <true, reverse acc>
+    | _ ->
+        (match definition_tokens input with
+         | <"parsed" | definition, rest> -> go rest (<definition, acc>)
+         | err -> err)
+  in
+  go tokens (<>)
+
+export def parse_source source =
+  match lex source with
+  | <true, tokens> -> parse_module tokens
+  | err -> err
+
+export def compile_source prims source =
+  match parse_source source with
+  | <true, defs> -> compile_ast prims defs
+  | err -> err
+
+-- Compile exactly one expression and require EOF.  This is the production
+-- `tuna.compile "expr"` entry point; it must not accept trailing definitions.
+export def compile_expr_source prims source =
+  match lex source with
+  | <true, tokens> ->
+      (match parse_expression #expr 0 tokens with
+       | <"parsed" | expr, <>> -> compile_accept prims <> expr
+       | <"parsed" | _, _> -> <false, "unexpected trailing tokens">
+       | err -> err)
+  | err -> err

@@ -1,0 +1,190 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+cat > "$work/valid.tuna" <<'TUNA'
+def add_one n = n + 1
+def identity x = x
+def polymorphic = identity "hello"
+export def result _ = add_one (-2)
+
+spec result "Uses a numeric definition."
+  status implemented
+  caps []
+  accept "result is negative" = result <> < 0
+TUNA
+bin/tuna check "$work/valid.tuna" > "$work/types"
+grep -Fx 'add_one : Nat -> Nat' "$work/types"
+grep -Fx 'polymorphic : String' "$work/types"
+bin/tuna check examples/hello.tuna | grep -Fx 'main : String -> String'
+
+cat > "$work/invalid.tuna" <<'TUNA'
+def add_one n = n + 1
+def bad = add_one "42"
+TUNA
+if bin/tuna check "$work/invalid.tuna" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected the checker to reject a string in a numeric call' >&2
+  exit 1
+fi
+[[ ! -s $work/stdout ]]
+grep -F 'bad: type mismatch: expected Nat, got String' "$work/stderr"
+
+# Lists, cons, records, field access, general match, §3.9 dedented match arms,
+# let?, let destructuring, forward spec references, unqualified std import, primitives.
+cat > "$work/rich.tuna" <<'TUNA'
+import "core/std"
+import "core/json" [jstr, json_encode]
+import "core/utf8" [utf8_validate]
+
+spec sum_pos "Forward spec reference before def."
+  status implemented
+  caps []
+  accept "sums positive numbers" = sum_pos [1; -2; 3] == 4
+
+def cfg = { host = "127.0.0.1"; port = 8080 }
+
+def get_port r = r.port + 1
+
+def rec sum_pos xs =
+  match xs with
+  | [] -> 0
+  | h :: t when h > 0 -> h + sum_pos t
+  | _ :: t -> sum_pos t
+
+def classify a b =
+  match a with
+  | true -> match b with
+            | true -> 1
+            | false -> 2
+  | false -> 3
+
+def parse_pair s =
+  let <a, b> = <bytes_len s, utf8_validate s> in
+  let? n = <"ok" | prim("int.band", a, 255)> in
+  match b with
+  | true -> <"ok" | json_encode (jstr (int_to_bytes (n + get_port cfg)))>
+  | false -> <"err" | "bad_utf8">
+TUNA
+bin/tuna check "$work/rich.tuna" > "$work/rich.types"
+grep -Fx 'sum_pos : List(Nat) -> Nat' "$work/rich.types"
+grep -Fx 'classify : Bool -> Bool -> Nat' "$work/rich.types"
+grep -Fx 'parse_pair : String -> Tree' "$work/rich.types"
+
+# Rejects missing record field and field access on a non-record.
+cat > "$work/bad_field.tuna" <<'TUNA'
+def cfg = { port = 8080 }
+def oops = cfg.missing
+TUNA
+if bin/tuna check "$work/bad_field.tuna" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected checker to reject missing record field' >&2
+  exit 1
+fi
+grep -F 'oops: record has no field: missing' "$work/stderr"
+
+cat > "$work/bad_nonrec.tuna" <<'TUNA'
+def f _ = { port = 8080 }
+def oops = f.port
+TUNA
+if bin/tuna check "$work/bad_nonrec.tuna" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected checker to reject field access on a function' >&2
+  exit 1
+fi
+grep -F "oops: cannot access field 'port'" "$work/stderr"
+
+# Row-polymorphic record constraints: carries { field: T; .. } through polymorphic parameters.
+cat > "$work/row_poly_ok.tuna" <<'TUNA'
+import "core/std" [bytes_len]
+def inc_port r = r.port + 1
+def host_len r = bytes_len r.host
+def both r = inc_port r + host_len r
+def ok_call = both { host = "127.0.0.1"; port = 8080; extra = true }
+TUNA
+bin/tuna check "$work/row_poly_ok.tuna" > "$work/row_poly_ok.types"
+grep -Fx 'inc_port : { port: Nat; .. } -> Nat' "$work/row_poly_ok.types"
+grep -Fx 'both : { host: String; port: Nat; .. } -> Nat' "$work/row_poly_ok.types"
+grep -Fx 'ok_call : Nat' "$work/row_poly_ok.types"
+
+cat > "$work/row_poly_bad_scalar.tuna" <<'TUNA'
+def inc_port r = r.port + 1
+def bad = inc_port 42
+TUNA
+if bin/tuna check "$work/row_poly_bad_scalar.tuna" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected checker to reject scalar passed to polymorphic record accessor' >&2
+  exit 1
+fi
+grep -F 'bad: type mismatch: expected { port: Nat; .. }, got Nat' "$work/stderr"
+
+cat > "$work/row_poly_bad_str.tuna" <<'TUNA'
+def inc_port r = r.port + 1
+def bad = inc_port "hello"
+TUNA
+if bin/tuna check "$work/row_poly_bad_str.tuna" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected checker to reject string passed to polymorphic record accessor' >&2
+  exit 1
+fi
+grep -F 'bad: type mismatch: expected { port: Nat; .. }, got String' "$work/stderr"
+
+cat > "$work/row_poly_bad_missing.tuna" <<'TUNA'
+def inc_port r = r.port + 1
+def bad = inc_port { host = "127.0.0.1" }
+TUNA
+if bin/tuna check "$work/row_poly_bad_missing.tuna" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected checker to reject record missing required field' >&2
+  exit 1
+fi
+grep -F 'bad: record has no field: port' "$work/stderr"
+
+cat > "$work/row_poly_bad_field_ty.tuna" <<'TUNA'
+def inc_port r = r.port + 1
+def bad = inc_port { port = "8080" }
+TUNA
+if bin/tuna check "$work/row_poly_bad_field_ty.tuna" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected checker to reject record with wrong field type' >&2
+  exit 1
+fi
+grep -F 'bad: type mismatch: expected Nat, got String' "$work/stderr"
+
+# Multi-package tuna.manifest checking with cross-package type inference.
+mkdir -p "$work/proj/src"
+cat > "$work/proj/src/lib.tuna" <<'TUNA'
+export def double n = n * 2
+TUNA
+cat > "$work/proj/src/app.tuna" <<'TUNA'
+import "app/lib" [double]
+export def main x = double (x + 1)
+TUNA
+cat > "$work/proj/tuna.manifest" <<'MANIFEST'
+app/lib 0.1.0 src/lib.tuna -
+app/main 0.1.0 src/app.tuna app/lib
+MANIFEST
+bin/tuna check "$work/proj" > "$work/proj.types"
+grep -Fx '# app/lib' "$work/proj.types"
+grep -Fx 'double : Nat -> Nat' "$work/proj.types"
+grep -Fx '# app/main' "$work/proj.types"
+grep -Fx 'main : Nat -> Nat' "$work/proj.types"
+
+cat > "$work/proj/src/app.tuna" <<'TUNA'
+import "app/lib" [double]
+export def main s = double (s ++ "!")
+TUNA
+if bin/tuna check "$work/proj/tuna.manifest" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected manifest checker to reject cross-package type mismatch' >&2
+  exit 1
+fi
+grep -F 'app/main: main: type mismatch: expected Nat, got String' "$work/stderr"
+
+# Large file (> 100 KB) chunked transport test.
+{
+  echo 'def seed = 1'
+  for i in $(seq 1 2600); do
+    printf -- '-- padding line %04d xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n' "$i"
+  done
+  echo 'export def large_ok x = x + seed'
+} > "$work/large.tuna"
+(( $(wc -c < "$work/large.tuna") > 100000 ))
+bin/tuna check "$work/large.tuna" > "$work/large.types"
+grep -Fx 'large_ok : Nat -> Nat' "$work/large.types"
+
+echo 'Native checker tests passed'

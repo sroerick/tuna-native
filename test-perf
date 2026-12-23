@@ -1,0 +1,127 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# 1. Clean file passes both normal and --strict
+bin/tuna perf --strict examples/hello.tuna > "$work/hello.perf"
+grep -E '^summary defs=[0-9]+ loc=[0-9]+/[0-9]+ ast=[0-9]+ exports=[0-9]+ accepts=[0-9]+ findings=0 high=0 warn=0 big_o=' "$work/hello.perf"
+
+# 2. Source blowup detection with exact file:line + --strict non-zero exit
+cat > "$work/bad.tuna" <<'EOF'
+def eq_pyr c =
+  match c == 1 with
+  | true -> 1
+  | false ->
+      (match c == 2 with
+       | true -> 2
+       | false ->
+           (match c == 3 with
+            | true -> 3
+            | false ->
+                (match c == 4 with
+                 | true -> 4
+                 | false -> 5)))
+
+def rec quad xs acc =
+  match xs with
+  | [] -> acc
+  | h :: t -> quad t (list_append acc [h])
+
+def wide = { a=1; b=2; c=3; d=4; e=5; f=6; g=7; h=8; i=9; j=10; k=11; l=12; m=13; n=14; o=15; p=16; q=17; r=18; s=19; t=20 }
+EOF
+
+bin/tuna perf "$work/bad.tuna" > "$work/bad.perf"
+grep -E 'bad\.tuna:[0-9]+ \[HIGH EQ-PYRAMID\] eq_pyr:' "$work/bad.perf"
+grep -E 'bad\.tuna:[0-9]+ \[HIGH QUAD-APPEND\] quad:' "$work/bad.perf"
+grep -E 'bad\.tuna:[0-9]+ \[HIGH WIDE-RECORD\] wide:' "$work/bad.perf"
+if bin/tuna perf --strict "$work/bad.tuna" >/dev/null 2>&1; then
+  echo 'expected --strict to fail on HIGH findings' >&2
+  exit 1
+fi
+
+# 3. Symbolic Big-O inference (--big-o)
+cat > "$work/bigo.tuna" <<'EOF'
+def rec bsearch k =
+  match k == 0 with
+  | true -> 0
+  | false -> bsearch (int_shr k 1)
+
+def rec build_trie n =
+  match n <= 0 with
+  | true -> 0
+  | false -> bsearch n + build_trie (n - 1)
+
+def rec fib n =
+  match n <= 1 with
+  | true -> n
+  | false -> fib (n - 1) + fib (n - 2)
+EOF
+
+bin/tuna perf --big-o "$work/bigo.tuna" > "$work/bigo.perf"
+grep -E '^  big-o bsearch : O\(log N\)' "$work/bigo.perf"
+grep -E '^  big-o build_trie : O\(N log N\)' "$work/bigo.perf"
+grep -E '^  big-o fib : O\(2\^N\)' "$work/bigo.perf"
+grep -E 'bigo\.tuna:[0-9]+ \[HIGH BIG-O\] fib:' "$work/bigo.perf"
+
+# 4. Compiled .tpack Merkle DAG perf analysis
+bin/tuna pack app/hello examples/hello.tuna "$work/hello.tpack" >/dev/null
+bin/tuna perf "$work/hello.tpack" > "$work/tpack.perf"
+grep -E '^tpack app/hello 0\.1\.0 root=[0-9a-f]{16} bytes=[0-9]+ dag=[0-9]+ s_comb=[0-9]+\([0-9]+%\) triage=[0-9]+ defs=[0-9]+ total=[0-9]+/[0-9]+\([0-9]+%\)' "$work/tpack.perf"
+grep -E '^  def main dag=[0-9]+ tree=[0-9]+ dup=[0-9]+x depth=[0-9]+ .* \[(TOTAL|REC)\]' "$work/tpack.perf"
+
+# Source-only memory report. Count syntax after parsing, including aliases,
+# decoded literal lengths and nested calls. Ignore specs and shadowed names.
+mkdir -p "$work/project/packages/example" "$work/project/bundles"
+cp "$work/hello.tpack" "$work/project/bundles/hello.tpack"
+src="$work/project/packages/example/memory.tuna"
+cat > "$src" <<'TUNA'
+import "core/std" [bytes_slice as cut, kv_set as put, list_append as append]
+def visible s i = cut s i 4 == "a\x00b\n" && prim("bytes.slice",s,i,1) != "k"
+def broader s i n = cut s i n == "abc" && cut s i 4 == "abc" && cut s i 0 == ""
+def shadow s = let cut x i n = x in cut s 0 1 == "a"
+def shadow_p s = match s with | <cut, v> -> cut v 0 1 == "a" | _ -> false
+def other s = "cut s 0 1" -- cut s 0 3 == "foo"
+def ordinary recs = put "k" (1 :: [2; 3]) { field = recs }
+def control s n =
+  let rec step i acc = if i <= 0 then acc else step (i - 1) (acc ++ s)
+  in step n ""
+def rec cautious n xs = if n <= 0 then xs else cautious (n - 1) (append [n] xs)
+def rec costly n xs = if n <= 0 then xs else costly (n - 1) (append xs [n])
+spec visible "cut s 0 1" status implemented caps [] accept "skip" = cut "abc" 0 1 == "a"
+TUNA
+bin/tuna perf --memory "$work/project" > "$work/memory"
+grep -F 'memory visible candidate=2 slice=0' "$work/memory"
+grep -F 'memory broader candidate=0 slice=3' "$work/memory"
+grep -E 'memory control .*growth=1 \[HIGH COPY-GROWTH\]' "$work/memory"
+grep -E 'memory costly .*growth=1 \[HIGH COPY-GROWTH\]' "$work/memory"
+grep -E 'memory cautious .*growth=0$' "$work/memory"
+grep -Fx 'summary memory candidate=2 slice=3 concat=1 append=2 update=1 list=4 record=1 tree=0 growth=2' "$work/memory"
+if grep -E 'memory shadow|^tpack ' "$work/memory"; then exit 1; fi
+if bin/tuna perf --memory --strict "$src" > "$work/strict"; then
+  echo 'expected --strict to fail on recursive copying' >&2
+  exit 1
+fi
+cmp "$work/memory" "$work/strict"
+
+# Manifest paths, the large input transport, and the two optional reports.
+printf 'test/memory 0.1.0 clean.tuna -\n' > "$work/tuna.manifest"
+printf '%s' '--' > "$work/clean.tuna"
+head -c 100000 /dev/zero | tr '\0' 'a' >> "$work/clean.tuna"
+printf '\ndef f x = <x>\n' >> "$work/clean.tuna"
+bin/tuna perf --memory --strict "$work/tuna.manifest" > "$work/clean"
+grep -E '^  memory f .*tree=1 growth=0$' "$work/clean"
+bin/tuna perf --big-o --memory examples/hello.tuna > "$work/both"
+grep '^  big-o main ' "$work/both"
+grep '^summary memory ' "$work/both"
+if bin/tuna perf --memory "$work/hello.tpack" >"$work/out" 2>"$work/err"; then exit 1; fi
+grep -F 'requires source' "$work/err"
+printf 'def broken = (' > "$work/broken.tuna"
+if bin/tuna perf --memory "$work/broken.tuna" >"$work/out" 2>"$work/err"; then exit 1; fi
+grep -F 'broken.tuna:' "$work/err"
+printf 'a\0b' > "$work/nul.tuna"
+if bin/tuna perf --memory "$work/nul.tuna" >"$work/out" 2>"$work/err"; then exit 1; fi
+grep -F 'NUL byte' "$work/err"
+
+echo 'Native perf checks passed'

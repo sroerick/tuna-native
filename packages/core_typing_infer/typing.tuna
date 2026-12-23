@@ -1,0 +1,160 @@
+-- core/typing_infer: Hindley-Milner inference machine for core/typing.
+-- Internal implementation package; core/typing re-exports the API.
+
+import "core/typing_kernel" [
+  ty_nat as k_ty_nat,
+  typing_env_empty as k_typing_env_empty,
+  typing_unify as k_typing_unify
+]
+import "core/typing_infer_eval" [
+  te_bool as e_te_bool,
+  te_nat as e_te_nat,
+  te_string as e_te_string,
+  te_tree as e_te_tree,
+  te_unit as e_te_unit,
+  te_var as e_te_var,
+  te_lam as e_te_lam,
+  te_app as e_te_app,
+  te_let as e_te_let,
+  te_let_rec as e_te_let_rec,
+  te_if as e_te_if,
+  te_list as e_te_list,
+  te_record as e_te_record,
+  te_field as e_te_field,
+  te_ann as e_te_ann,
+  te_binop as e_te_binop,
+  te_leaf as e_te_leaf,
+  te_stem as e_te_stem,
+  te_fork as e_te_fork,
+  typing_eval_step as eval_step
+]
+import "core/typing_infer_return" [typing_return_step as return_step]
+
+def ty_nat = k_ty_nat
+def typing_eval_step env subst next_id expr cont = eval_step env subst next_id expr cont
+def typing_return_step ty subst next_id cont = return_step ty subst next_id cont
+def typing_env_empty = k_typing_env_empty
+def typing_unify a b subst = k_typing_unify a b subst
+
+export def te_bool b = e_te_bool b
+export def te_nat n = e_te_nat n
+export def te_string s = e_te_string s
+export def te_tree t = e_te_tree t
+export def te_unit = e_te_unit
+export def te_var name = e_te_var name
+export def te_lam param body = e_te_lam param body
+export def te_app fn_expr arg = e_te_app fn_expr arg
+export def te_let name value body = e_te_let name value body
+export def te_let_rec name param body rest = e_te_let_rec name param body rest
+export def te_if cond then_expr else_expr = e_te_if cond then_expr else_expr
+export def te_list exprs = e_te_list exprs
+export def te_record fields = e_te_record fields
+export def te_field record name = e_te_field record name
+export def te_ann expr ty = e_te_ann expr ty
+export def te_binop op left right = e_te_binop op left right
+export def te_leaf = e_te_leaf
+export def te_stem child = e_te_stem child
+export def te_fork left right = e_te_fork left right
+
+def typing_step task =
+  match task with
+  | <"#eval" | env, subst, next_id, expr, cont> ->
+      typing_eval_step env subst next_id expr cont
+  | <"#return" | ty, subst, next_id, cont> ->
+      typing_return_step ty subst next_id cont
+  | _ -> <"done" | <"err" | <"invalid_machine_task" | task>>>
+
+def rec typing_run task =
+  match typing_step task with
+  | <"next" | task2> -> typing_run task2
+  | <"done" | result> -> result
+  | _ -> <"err" | <"invalid_machine_state" |>>
+
+export def typing_infer_with env expr =
+  typing_run <"#eval" | env, [], 0, expr, []>
+
+export def typing_infer expr = typing_infer_with typing_env_empty expr
+
+export def typing_check_with env expr expected =
+  match typing_infer_with env expr with
+  | <"ok" | actual> ->
+      (match typing_unify actual expected [] with
+       | <"ok" | _> -> <"ok" | actual>
+       | <"err" | err> -> <"err" | err>)
+  | <"err" | err> -> <"err" | err>
+  | _ -> <"err" | <"invalid_inference_state" |>>
+
+export def typing_check expr expected = typing_check_with typing_env_empty expr expected
+
+
+
+
+spec typing_infer
+  "First-class types and optional Hindley-Milner inference over a tagged expression AST."
+  status implemented
+  caps []
+  accept "literals have their primitive types" =
+    typing_infer (te_bool true) == <"ok" | <"bool" |>>
+    && typing_infer (te_nat 42) == <"ok" | <"nat" |>>
+    && typing_infer (te_string "hi") == <"ok" | <"string" |>>
+    && typing_infer (te_tree (<1, 2>)) == <"ok" | <"tree" |>>
+    && typing_infer te_unit == <"ok" | <"unit" |>>
+  accept "identity infers a function type" =
+    typing_infer (te_lam "x" (te_var "x"))
+    == <"ok" | <"fun" | <"var" | 0>, <"var" | 0>>>
+  accept "application instantiates identity at nat" =
+    typing_infer (te_app (te_lam "x" (te_var "x")) (te_nat 7))
+    == <"ok" | <"nat" |>>
+  accept "let generalizes the identity function" =
+    let id_expr = te_lam "x" (te_var "x") in
+    let body =
+      te_let "a" (te_app (te_var "id") (te_nat 1))
+        (te_app (te_var "id") (te_string "s"))
+    in
+    typing_infer (te_let "id" id_expr body) == <"ok" | <"string" |>>
+  accept "recursive let types a self-referential function" =
+    let fact_body =
+      te_if
+        (te_binop "==" (te_var "n") (te_nat 0))
+        (te_nat 1)
+        (te_binop "*" (te_var "n")
+          (te_app (te_var "fact")
+            (te_binop "-" (te_var "n") (te_nat 1))))
+    in
+    typing_infer
+      (te_let_rec "fact" "n" fact_body
+        (te_app (te_var "fact") (te_nat 5)))
+    == <"ok" | <"nat" |>>
+  accept "if requires bool condition and matching branches" =
+    typing_infer (te_if (te_bool true) (te_nat 1) (te_nat 2)) == <"ok" | <"nat" |>>
+    && (match typing_infer (te_if (te_nat 1) (te_nat 1) (te_nat 2)) with
+        | <"err" | <"type_mismatch" | _, _>> -> true
+        | _ -> false)
+    && (match typing_infer (te_if (te_bool false) (te_nat 1) (te_string "x")) with
+        | <"err" | <"type_mismatch" | _, _>> -> true
+        | _ -> false)
+  accept "lists are homogeneous and records expose fields" =
+    typing_infer (te_list [te_nat 1; te_nat 2]) == <"ok" | <"list" | <"nat" |>>>
+    && (match typing_infer (te_list [te_nat 1; te_string "x"]) with
+        | <"err" | <"type_mismatch" | _, _>> -> true
+        | _ -> false)
+    && typing_infer
+         (te_field
+           (te_record [ <"name", te_string "tuna">; <"version", te_nat 3> ])
+           "name")
+       == <"ok" | <"string" |>>
+  accept "annotations and arithmetic operators are checked" =
+    typing_check (te_ann (te_nat 5) ty_nat) ty_nat == <"ok" | <"nat" |>>
+    && typing_infer (te_binop "+" (te_nat 20) (te_nat 22)) == <"ok" | <"nat" |>>
+    && typing_infer (te_binop "<" (te_nat 1) (te_nat 2)) == <"ok" | <"bool" |>>
+    && (match typing_infer (te_binop "+" (te_nat 1) (te_string "x")) with
+        | <"err" | <"type_mismatch" | _, _>> -> true
+        | _ -> false)
+  accept "unbound variables and non-function application fail cleanly" =
+    (match typing_infer (te_var "missing") with
+     | <"err" | <"unbound_variable" | "missing">> -> true
+     | _ -> false)
+    && (match typing_infer (te_app (te_nat 1) (te_nat 2)) with
+        | <"err" | <"type_mismatch" | _, _>> -> true
+        | _ -> false)
+

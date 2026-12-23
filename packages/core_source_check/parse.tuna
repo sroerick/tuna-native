@@ -1,0 +1,753 @@
+-- core/source_check_parse: Type-preserving Tuna lexer & parser with §3.9 match-arm column binding.
+import "core/std" [list_rev]
+
+def ok_p val rest = <"parsed" | val, rest>
+def err_p msg = <"err" | msg>
+
+def byte s i = prim("bytes.at", s, i)
+def slice s i n = prim("bytes.slice", s, i, n)
+def blen s = prim("bytes.len", s)
+def bfind s needle = prim("bytes.find", s, needle)
+
+-- Lexer tracking column positions on '|' arm bars.
+
+def is_digit c = c >= 48 && c <= 57
+def is_lower c = c >= 97 && c <= 122
+def is_letter c = is_lower c || (c >= 65 && c <= 90) || c == 95
+def is_word_byte c = is_letter c || is_digit c || c == 39 || c == 46
+def is_kw_byte c = is_lower c || is_digit c || c == 95 || c == 46 || c == 45
+
+def scan_while s pred i0 =
+  let rec go i =
+    match pred (byte s i) with
+    | true -> go (i + 1)
+    | false -> i
+  in
+  go i0
+
+def hex_digit c =
+  match c >= 48 && c <= 57 with
+  | true -> c - 48
+  | false ->
+      match c >= 97 && c <= 102 with
+      | true -> c - 87
+      | false ->
+          match c >= 65 && c <= 70 with
+          | true -> c - 55
+          | false -> -1
+
+def byte_of_int n =
+  let b = n % 256 in
+  match b % 2 == 0 with
+  | true -> [b / 2]
+  | false -> [0 - (b + 1) / 2]
+
+def escape_byte c =
+  match c with
+  | 34 -> <true, "\"">
+  | 92 -> <true, "\\">
+  | 110 -> <true, "\n">
+  | 114 -> <true, "\r">
+  | 116 -> <true, "\t">
+  | _ -> <false, "invalid string escape">
+
+def lex_string s i0 col0 =
+  let rec go i col acc =
+    match byte s i with
+    | -1 -> <false, "unclosed string">
+    | 34 -> <"tok" | <"bytes" | acc>, i + 1, col + 1>
+    | 10 -> go (i + 1) 0 (acc ++ "\n")
+    | 92 ->
+        (match byte s (i + 1) with
+         | 120 ->
+             let hi = hex_digit (byte s (i + 2)) in
+             let lo = hex_digit (byte s (i + 3)) in
+             (match hi >= 0 && lo >= 0 with
+              | true -> go (i + 4) (col + 4) (acc ++ byte_of_int (hi * 16 + lo))
+              | false -> <false, "invalid hex escape">)
+         | nc ->
+             (match escape_byte nc with
+              | <true, esc> -> go (i + 2) (col + 2) (acc ++ esc)
+              | err -> err))
+    | _ -> go (i + 1) (col + 1) (acc ++ slice s i 1)
+  in
+  go i0 col0 ""
+
+def lex_punct s i col =
+  let pair = slice s i 2 in
+  let pairs = "\n->\n|>\n::\n==\n!=\n<=\n>=\n&&\n||\n++" in
+  let is_pair = blen pair == 2 && bfind pair "\n" < 0 && bfind pairs pair >= 0 in
+  match is_pair with
+  | true -> <"tok" | pair, i + 2, col + 2>
+  | false ->
+      let single = slice s i 1 in
+      (match single == "|" with
+       | true -> <"tok" | <"bar" | col>, i + 1, col + 1>
+       | false ->
+           (match bfind "()[]{}<>,;=+-*/%?." single >= 0 with
+            | true -> <"tok" | single, i + 1, col + 1>
+            | false -> <false, "unexpected character: " ++ single>))
+
+def lex_word s i col =
+  let next = scan_while s is_word_byte i in
+  let word = slice s i (next - i) in
+  let reserved = " def rec export import let in fn match with when not prim spec accept true false if then else " in
+  let tok =
+    match bfind reserved (" " ++ word ++ " ") >= 0 with
+    | true -> word
+    | false -> <"id" | word>
+  in
+  <"tok" | tok, next, col + (next - i)>
+
+def lex_number s i col =
+  let next = scan_while s is_digit i in
+  match prim("bytes.to_int", slice s i (next - i)) with
+  | <true, val> -> <"tok" | <"number" | val>, next, col + (next - i)>
+  | _ -> <false, "integer out of range">
+
+def lex_keyword s i col =
+  match is_lower (byte s i) with
+  | true ->
+      let next = scan_while s is_kw_byte i in
+      <"tok" | <"keyword" | slice s i (next - i)>, next, col + 1 + (next - i)>
+  | false -> <false, "invalid keyword">
+
+def skip_comment s i0 =
+  let rec go i =
+    let c = byte s i in
+    match c >= 0 && c != 10 with
+    | true -> go (i + 1)
+    | false -> i
+  in
+  go i0
+
+def lex_with_cols source =
+  let s = prim("bytes.concat", "", source) in
+  let rec go i col acc =
+    match byte s i with
+    | -1 -> <true, list_rev acc>
+    | 10 -> go (i + 1) 0 acc
+    | c when c == 32 || c == 9 || c == 13 -> go (i + 1) (col + 1) acc
+    | 45 when byte s (i + 1) == 45 -> go (skip_comment s (i + 2)) col acc
+    | 34 ->
+        (match lex_string s (i + 1) (col + 1) with
+         | <"tok" | tok, ni, nc> -> go ni nc (tok :: acc)
+         | err -> err)
+    | 35 ->
+        (match lex_keyword s (i + 1) col with
+         | <"tok" | tok, ni, nc> -> go ni nc (tok :: acc)
+         | err -> err)
+    | c when is_letter c ->
+        (match lex_word s i col with
+         | <"tok" | tok, ni, nc> -> go ni nc (tok :: acc)
+         | err -> err)
+    | c when is_digit c ->
+        (match lex_number s i col with
+         | <"tok" | tok, ni, nc> -> go ni nc (tok :: acc)
+         | err -> err)
+    | _ ->
+        (match lex_punct s i col with
+         | <"tok" | tok, ni, nc> -> go ni nc (tok :: acc)
+         | err -> err)
+  in
+  go 0 0 []
+
+-- Parser
+
+def rec dotted_fields lhs rest =
+  let dot = bfind rest "." in
+  match dot < 0 with
+  | true -> <"e_field" | lhs, rest>
+  | false ->
+      let head = slice rest 0 dot in
+      let tail = slice rest (dot + 1) (blen rest - dot - 1) in
+      dotted_fields (<"e_field" | lhs, head>) tail
+
+def ident_expr name =
+  let dot = bfind name "." in
+  match dot < 0 with
+  | true -> <"e_var" | name>
+  | false ->
+      let base = slice name 0 dot in
+      let rest = slice name (dot + 1) (blen name - dot - 1) in
+      dotted_fields (<"e_var" | base>) rest
+
+def finish val closing tokens =
+  match tokens with
+  | <tok, rest> when tok == closing -> ok_p val rest
+  | _ -> err_p ("expected '" ++ closing ++ "'")
+
+def parse_sep_list parse mode sep close tokens =
+  let rec go input acc =
+    match input with
+    | <tok, rest> when tok == close -> ok_p (list_rev acc) rest
+    | _ ->
+        (match parse mode (-1) 0 input with
+         | <"parsed" | item, <tok, rest>> when tok == sep ->
+             go rest (item :: acc)
+         | <"parsed" | item, <tok, rest>> when tok == close ->
+             ok_p (list_rev (item :: acc)) rest
+         | <"parsed" | _, _> ->
+             err_p ("expected '" ++ sep ++ "' or '" ++ close ++ "'")
+         | err -> err)
+  in
+  go tokens []
+
+def rec fork_right_expr items =
+  match items with
+  | [x] -> x
+  | h :: t -> <"e_fork" | h, fork_right_expr t>
+  | _ -> <"e_leaf" |>
+
+def rec fork_right_pat items =
+  match items with
+  | [x] -> x
+  | h :: t -> <"p_fork" | h, fork_right_pat t>
+  | _ -> <"p_leaf" |>
+
+def make_fork mode items =
+  match mode with
+  | #pattern -> fork_right_pat items
+  | _ -> fork_right_expr items
+
+def make_stem mode child =
+  match mode with
+  | #pattern -> <"p_stem" | child>
+  | _ -> <"e_stem" | child>
+
+def make_leaf mode =
+  match mode with
+  | #pattern -> <"p_leaf" |>
+  | _ -> <"e_leaf" |>
+
+def make_rose mode tag items =
+  match mode with
+  | #pattern -> <"p_rose" | tag, items>
+  | _ -> <"e_rose" | tag, items>
+
+def body_mode mode =
+  match mode with
+  | #pattern -> #pattern
+  | _ -> #angle
+
+def parse_tree_tail parse mode first tokens =
+  let rec go acc input =
+    match input with
+    | <">", rest> -> ok_p (make_fork mode (list_rev acc)) rest
+    | <",", rest> ->
+        (match parse mode (-1) 0 rest with
+         | <"parsed" | item, tail> -> go (item :: acc) tail
+         | err -> err)
+    | _ -> err_p "expected ',' or '>' in tree"
+  in
+  match tokens with
+  | <">", rest> -> ok_p (make_stem mode first) rest
+  | <",", rest> -> go [first] (<",", rest>)
+  | _ -> err_p "expected ',' or '>' in tree"
+
+def parse_tree_general parse mode tokens =
+  let bm = body_mode mode in
+  match parse bm (-1) 0 tokens with
+  | <"parsed" | first, rest> -> parse_tree_tail parse bm first rest
+  | err -> err
+
+def parse_tree parse mode tokens =
+  match tokens with
+  | <">", rest> -> ok_p (make_leaf mode) rest
+  | <<"bytes" | tag>, <"|>", tail>> -> ok_p (make_rose mode tag []) tail
+  | <<"bytes" | tag>, <<"bar" | _>, tail>> ->
+      let bm = body_mode mode in
+      (match parse_sep_list parse bm "," ">" tail with
+       | <"parsed" | items, rest> -> ok_p (make_rose mode tag items) rest
+       | err -> err)
+  | _ -> parse_tree_general parse mode tokens
+
+def parse_prim parse mode tokens =
+  match tokens with
+  | <"(", <<"bytes" | name>, <")", rest>>> -> ok_p <"e_prim" | name, []> rest
+  | <"(", <<"bytes" | name>, <",", rest>>> ->
+      (match parse_sep_list parse mode "," ")" rest with
+       | <"parsed" | args, tail> -> ok_p <"e_prim" | name, args> tail
+       | err -> err)
+  | _ -> err_p "expected primitive name and arguments"
+
+def parse_params closing tokens =
+  let rec go input acc =
+    match input with
+    | <tok, rest> when tok == closing -> ok_p (list_rev acc) rest
+    | <<"id" | name>, rest> -> go rest (name :: acc)
+    | _ -> err_p ("expected parameter or '" ++ closing ++ "'")
+  in
+  go tokens []
+
+def parse_fn parse mode ocol tokens =
+  match parse_params "->" tokens with
+  | <"parsed" | [], _> -> err_p "expected function parameter"
+  | <"parsed" | params, rest> ->
+      (match parse mode ocol 0 rest with
+       | <"parsed" | body, tail> -> ok_p <"e_fn" | params, body> tail
+       | err -> err)
+  | err -> err
+
+def parse_record parse mode tokens =
+  let rec go input acc =
+    match input with
+    | <"}", rest> -> ok_p <"e_record" | list_rev acc> rest
+    | <<"id" | key>, <"=", rest>> ->
+        (match parse mode (-1) 0 rest with
+         | <"parsed" | val, <";", tail>> -> go tail (<key, val> :: acc)
+         | <"parsed" | val, <"}", tail>> ->
+             ok_p <"e_record" | list_rev (<key, val> :: acc)> tail
+         | <"parsed" | _, _> -> err_p "expected ';' or '}' in record"
+         | err -> err)
+    | _ -> err_p "expected field name and '=' in record"
+  in
+  go tokens []
+
+def parse_let_in parse mode ocol rhs_node tokens =
+  match tokens with
+  | <"in", rest> ->
+      (match parse mode ocol 0 rest with
+       | <"parsed" | body, tail> ->
+           (match rhs_node with
+            | <"named" | name, is_rec, params, val> ->
+                ok_p <"e_let" | name, is_rec, params, val, body> tail
+            | <"pat" | pat, val> -> ok_p <"e_let_pat" | pat, val, body> tail
+            | <"try" | pat, val> -> ok_p <"e_let_try" | pat, val, body> tail
+            | _ -> err_p "invalid let state")
+       | err -> err)
+  | _ -> err_p "expected 'in'"
+
+def parse_let_pat parse mode ocol kind tokens =
+  match parse #pattern (-1) 0 tokens with
+  | <"parsed" | pat, <"=", rest>> ->
+      (match parse mode ocol 0 rest with
+       | <"parsed" | val, tail> ->
+           let tag = match kind with | true -> <"try" | pat, val> | false -> <"pat" | pat, val> in
+           parse_let_in parse mode ocol tag tail
+       | err -> err)
+  | <"parsed" | _, _> -> err_p "expected '=' after let pattern"
+  | err -> err
+
+def parse_let_named parse mode ocol is_rec name rest =
+  match parse_params "=" rest with
+  | <"parsed" | params, tail> ->
+      (match parse mode ocol 0 tail with
+       | <"parsed" | val, after> ->
+           parse_let_in parse mode ocol <"named" | name, is_rec, params, val> after
+       | err -> err)
+  | err -> err
+
+def parse_let parse mode ocol tokens =
+  match tokens with
+  | <"?", rest> -> parse_let_pat parse mode ocol true rest
+  | <"rec", <<"id" | name>, rest>> -> parse_let_named parse mode ocol true name rest
+  | <"rec", _> -> err_p "expected recursive binding name"
+  | <<"id" | _>, <"::", _>> -> parse_let_pat parse mode ocol false tokens
+  | <<"id" | name>, rest> -> parse_let_named parse mode ocol false name rest
+  | _ -> parse_let_pat parse mode ocol false tokens
+
+def max_col a b = match a > b with | true -> a | false -> b
+
+def parse_arm_rest parse mode arm_ocol pat tokens =
+  let parse_body guard tail =
+    match parse mode arm_ocol 0 tail with
+    | <"parsed" | body, after> -> ok_p <"arm" | pat, guard, body> after
+    | err -> err
+  in
+  match tokens with
+  | <"when", rest> ->
+      (match parse mode (-1) 0 rest with
+       | <"parsed" | guard, <"->", tail>> -> parse_body (<guard>) tail
+       | <"parsed" | _, _> -> err_p "expected '->' after match guard"
+       | err -> err)
+  | <"->", rest> -> parse_body <> rest
+  | _ -> err_p "expected '->' in match arm"
+
+def rec prepend_or_arms pats guard body acc =
+  match pats with
+  | [] -> acc
+  | pat :: rest -> prepend_or_arms rest guard body (<"arm" | pat, guard, body> :: acc)
+
+def parse_or_pats parse pat1 tokens =
+  let rec go rem acc =
+    match rem with
+    | <<"bar" | _>, rest> ->
+        (match parse #pattern (-1) 0 rest with
+         | <"parsed" | p, tail> -> go tail (p :: acc)
+         | err -> err)
+    | _ -> ok_p (list_rev acc) rem
+  in
+  go tokens [pat1]
+
+def parse_arm_rest_multi parse mode arm_ocol pats tokens =
+  let parse_body guard tail =
+    match parse mode arm_ocol 0 tail with
+    | <"parsed" | body, after> -> ok_p (<guard, body>) after
+    | err -> err
+  in
+  match tokens with
+  | <"when", rest> ->
+      (match parse mode (-1) 0 rest with
+       | <"parsed" | guard, <"->", tail>> -> parse_body (<guard>) tail
+       | <"parsed" | _, _> -> err_p "expected '->' after match guard"
+       | err -> err)
+  | <"->", rest> -> parse_body <> rest
+  | _ -> err_p "expected '->' in match arm"
+
+def parse_match_arms parse mode ocol tokens =
+  let rec go arm_ocol input acc =
+    match input with
+    | <<"bar" | col>, rest> when ocol < 0 || col > ocol ->
+        (match parse #pattern (-1) 0 rest with
+         | <"parsed" | pat, tail> ->
+             (match parse_or_pats parse pat tail with
+              | <"parsed" | pats, after_pats> ->
+                  (match parse_arm_rest_multi parse mode arm_ocol pats after_pats with
+                   | <"parsed" | <guard, body>, next> -> go arm_ocol next (prepend_or_arms pats guard body acc)
+                   | err -> err)
+              | err -> err)
+         | err -> err)
+    | _ -> ok_p (list_rev acc) input
+  in
+  match tokens with
+  | <<"bar" | first_col>, rest> ->
+      let arm_ocol = max_col ocol first_col in
+      (match parse #pattern (-1) 0 rest with
+       | <"parsed" | pat, tail> ->
+           (match parse_or_pats parse pat tail with
+            | <"parsed" | pats, after_pats> ->
+                (match parse_arm_rest_multi parse mode arm_ocol pats after_pats with
+                 | <"parsed" | <guard, body>, next> -> go arm_ocol next (prepend_or_arms pats guard body [])
+                 | err -> err)
+            | err -> err)
+       | err -> err)
+  | _ -> err_p "expected a match arm"
+
+def parse_cond parse mode ocol tokens =
+  let rec go arm_ocol input acc =
+    match input with
+    | <<"bar" | col>, <<"id" | "_">, <"->", rest>>> when ocol < 0 || col > ocol ->
+        (match parse mode arm_ocol 0 rest with
+         | <"parsed" | body, next> -> go arm_ocol next (<"arm" | <"p_wild" |>, <>, body> :: acc)
+         | err -> err)
+    | <<"bar" | col>, rest> when ocol < 0 || col > ocol ->
+        (match parse mode (-1) 0 rest with
+         | <"parsed" | guard, <"->", after_arrow>> ->
+             (match parse mode arm_ocol 0 after_arrow with
+              | <"parsed" | body, next> -> go arm_ocol next (<"arm" | <"p_wild" |>, <guard>, body> :: acc)
+              | err -> err)
+         | <"parsed" | _, _> -> err_p "expected '->' in cond arm"
+         | err -> err)
+    | _ -> ok_p <"e_match" | <"e_leaf" |>, list_rev acc> input
+  in
+  match tokens with
+  | <<"bar" | first_col>, _> -> go (max_col ocol first_col) tokens []
+  | _ -> err_p "expected a cond arm"
+
+def parse_if parse mode ocol tokens =
+  match parse mode (-1) 0 tokens with
+  | <"parsed" | cond_e, <"then", r1>> ->
+      (match parse mode (-1) 0 r1 with
+       | <"parsed" | then_e, <"else", r2>> ->
+           (match parse mode ocol 0 r2 with
+            | <"parsed" | else_e, tail> ->
+                let t_arm = <"arm" | <"p_bool" | true>, <>, then_e> in
+                let f_arm = <"arm" | <"p_bool" | false>, <>, else_e> in
+                ok_p <"e_match" | cond_e, [t_arm; f_arm]> tail
+            | err -> err)
+       | <"parsed" | _, _> -> err_p "expected 'else' in if expression"
+       | err -> err)
+  | <"parsed" | _, _> -> err_p "expected 'then' in if expression"
+  | err -> err
+
+def parse_match parse mode ocol tokens =
+  match parse mode (-1) 0 tokens with
+  | <"parsed" | scrut, <"with", rest>> ->
+      (match parse_match_arms parse mode ocol rest with
+       | <"parsed" | arms, tail> -> ok_p <"e_match" | scrut, arms> tail
+       | err -> err)
+  | <"parsed" | _, _> -> err_p "expected 'with' in match"
+  | err -> err
+
+def parse_neg parse mode ocol tokens =
+  match tokens with
+  | <<"number" | n>, rest> ->
+      (match mode with
+       | #pattern -> ok_p <"p_num" | 0 - n> rest
+       | _ -> ok_p <"e_num" | 0 - n> rest)
+  | _ when mode == #pattern -> err_p "expected integer after '-'"
+  | _ ->
+      (match parse mode ocol 9 tokens with
+       | <"parsed" | val, rest> -> ok_p <"e_neg" | val> rest
+       | err -> err)
+
+def parse_kw_expr parse mode ocol tokens =
+  match tokens with
+  | <"match", rest> -> parse_match parse mode ocol rest
+  | <"if", rest> -> parse_if parse mode ocol rest
+  | <"let", rest> -> parse_let parse mode ocol rest
+  | <"not", rest> ->
+      (match parse mode ocol 9 rest with
+       | <"parsed" | e, tail> -> ok_p <"e_not" | e> tail
+       | err -> err)
+  | <"fn", rest> -> parse_fn parse mode ocol rest
+  | <"prim", rest> -> parse_prim parse mode rest
+  | _ -> err_p "expected an expression"
+
+def parse_list_lit parse mode tokens =
+  match parse_sep_list parse mode ";" "]" tokens with
+  | <"parsed" | items, tail> ->
+      (match mode with
+       | #pattern -> ok_p <"p_list" | items> tail
+       | _ -> ok_p <"e_list" | items> tail)
+  | err -> err
+
+def parse_prefix_compound parse mode ocol tokens =
+  match tokens with
+  | <"(", rest> ->
+      (match parse mode (-1) 0 rest with
+       | <"parsed" | e, tail> -> finish e ")" tail
+       | err -> err)
+  | <"<", rest> -> parse_tree parse mode rest
+  | <"[", rest> -> parse_list_lit parse mode rest
+  | <"{", rest> when mode != #pattern -> parse_record parse mode rest
+  | <"-", rest> -> parse_neg parse mode ocol rest
+  | _ when mode == #pattern -> err_p "expected a pattern"
+  | _ -> parse_kw_expr parse mode ocol tokens
+
+def parse_prefix parse mode ocol tokens =
+  match tokens with
+  | <<"id" | "_">, rest> when mode == #pattern -> ok_p <"p_wild" |> rest
+  | <<"id" | name>, rest> when mode == #pattern -> ok_p <"p_var" | name> rest
+  | <<"id" | "cond">, <<"bar" | _>, _>> ->
+      (match tokens with
+       | <_, rest> -> parse_cond parse mode ocol rest)
+  | <<"id" | name>, rest> -> ok_p (ident_expr name) rest
+  | <<"number" | n>, rest> ->
+      (match mode with | #pattern -> ok_p <"p_num" | n> rest | _ -> ok_p <"e_num" | n> rest)
+  | <<"bytes" | s>, rest> ->
+      (match mode with | #pattern -> ok_p <"p_str" | s> rest | _ -> ok_p <"e_str" | s> rest)
+  | <<"keyword" | s>, rest> ->
+      (match mode with | #pattern -> ok_p <"p_kw" | s> rest | _ -> ok_p <"e_kw" | s> rest)
+  | <"true", rest> ->
+      (match mode with | #pattern -> ok_p <"p_bool" | true> rest | _ -> ok_p <"e_bool" | true> rest)
+  | <"false", rest> ->
+      (match mode with | #pattern -> ok_p <"p_bool" | false> rest | _ -> ok_p <"e_bool" | false> rest)
+  | _ -> parse_prefix_compound parse mode ocol tokens
+
+def infix_prec mode op =
+  match op with
+  | "::" -> <"op" | 5, 5>
+  | _ when mode == #pattern -> <>
+  | "|>" -> <"op" | 1, 2>
+  | "||" -> <"op" | 2, 2>
+  | "&&" -> <"op" | 3, 3>
+  | "==" -> <"op" | 4, 5>
+  | "!=" -> <"op" | 4, 5>
+  | "<"  -> <"op" | 4, 5>
+  | "<=" -> <"op" | 4, 5>
+  | ">=" -> <"op" | 4, 5>
+  | ">" when mode == #expr -> <"op" | 4, 5>
+  | "+"  -> <"op" | 6, 7>
+  | "-"  -> <"op" | 6, 7>
+  | "++" -> <"op" | 6, 7>
+  | "*"  -> <"op" | 7, 8>
+  | "/"  -> <"op" | 7, 8>
+  | "%"  -> <"op" | 7, 8>
+  | _ -> <>
+
+def make_infix mode op a b =
+  match op with
+  | "::" ->
+      (match mode with | #pattern -> <"p_cons" | a, b> | _ -> <"e_cons" | a, b>)
+  | "|>" -> <"e_app" | b, a>
+  | _ -> <"e_binop" | op, a, b>
+
+def app_start tokens =
+  match tokens with
+  | <<"id" | _>, _> -> true
+  | <<"number" | _>, _> -> true
+  | <<"bytes" | _>, _> -> true
+  | <<"keyword" | _>, _> -> true
+  | <"true", _> -> true
+  | <"false", _> -> true
+  | <"(", _> -> true
+  | <"[", _> -> true
+  | <"{", _> -> true
+  | <"prim", _> -> true
+  | <"<", <">", _>> -> true
+  | <"<", <<"bytes" | _>, <"|>", _>>> -> true
+  | <"<", <<"bytes" | _>, <<"bar" | _>, _>>> -> true
+  | _ -> false
+
+def parse_tail parse mode ocol min_p parsed_lhs =
+  let rec go lhs tokens =
+    match tokens with
+    | <".", <<"id" | field>, rest>> when mode != #pattern ->
+        go (dotted_fields lhs field) rest
+    | <op, rest> ->
+        (match mode != #pattern && min_p <= 9 && app_start tokens with
+         | true ->
+             (match parse mode ocol 10 tokens with
+              | <"parsed" | rhs, tail> -> go <"e_app" | lhs, rhs> tail
+              | err -> err)
+         | false ->
+             (match infix_prec mode op with
+              | <"op" | lprec, rprec> when lprec >= min_p ->
+                  (match parse mode ocol rprec rest with
+                   | <"parsed" | rhs, tail> -> go (make_infix mode op lhs rhs) tail
+                   | err -> err)
+              | _ -> ok_p lhs tokens))
+    | _ -> ok_p lhs tokens
+  in
+  match parsed_lhs with
+  | <"parsed" | lhs, tokens> -> go lhs tokens
+  | err -> err
+
+export def rec parse_expr mode ocol min_p tokens =
+  parse_tail parse_expr mode ocol min_p (parse_prefix parse_expr mode ocol tokens)
+
+-- Top-level items: import, spec, def / export def
+
+def parse_import_syms tokens =
+  let rec go input acc =
+    match input with
+    | <"]", rest> -> ok_p (list_rev acc) rest
+    | <<"id" | name>, <<"id" | "as">, <<"id" | alias>, <",", rest>>>> ->
+        go rest (<name, alias> :: acc)
+    | <<"id" | name>, <<"id" | "as">, <<"id" | alias>, <"]", rest>>>> ->
+        ok_p (list_rev (<name, alias> :: acc)) rest
+    | <<"id" | name>, <",", rest>> -> go rest (<name, name> :: acc)
+    | <<"id" | name>, <"]", rest>> -> ok_p (list_rev (<name, name> :: acc)) rest
+    | _ -> err_p "expected import symbol list"
+  in
+  go tokens []
+
+def parse_import tokens =
+  match tokens with
+  | <<"bytes" | pkg>, <"[", rest>> ->
+      (match parse_import_syms rest with
+       | <"parsed" | syms, tail> -> ok_p <"import" | pkg, syms> tail
+       | err -> err)
+  | <<"bytes" | pkg>, rest> -> ok_p <"import" | pkg, []> rest
+  | _ -> err_p "expected import package name"
+
+def skip_cap_list tokens =
+  let rec go input =
+    match input with
+    | <"]", rest> -> ok_p <> rest
+    | <<"id" | _>, <",", rest>> -> go rest
+    | <<"id" | _>, <"]", rest>> -> ok_p <> rest
+    | _ -> err_p "invalid capability list"
+  in
+  match tokens with
+  | <"[", rest> -> go rest
+  | _ -> err_p "expected '[' in capability list"
+
+def parse_accept_one tokens =
+  let after_caps input =
+    match input with
+    | <<"bytes" | label>, <"=", rest>> ->
+        (match parse_expr #expr (-1) 0 rest with
+         | <"parsed" | expr, tail> -> ok_p (<label, expr>) tail
+         | err -> err)
+    | _ -> err_p "expected accept label and '='"
+  in
+  match tokens with
+  | <"[", _> ->
+      (match skip_cap_list tokens with
+       | <"parsed" | _, tail> -> after_caps tail
+       | err -> err)
+  | _ -> after_caps tokens
+
+def parse_accepts tokens =
+  let rec go input acc =
+    match input with
+    | <"accept", rest> ->
+        (match parse_accept_one rest with
+         | <"parsed" | item, tail> -> go tail (item :: acc)
+         | err -> err)
+    | _ -> ok_p (list_rev acc) input
+  in
+  go tokens []
+
+def parse_spec_body target tokens =
+  let after_status input =
+    match input with
+    | <<"id" | "caps">, rest> ->
+        (match skip_cap_list rest with
+         | <"parsed" | _, tail> -> parse_accepts tail
+         | err -> err)
+    | _ -> parse_accepts input
+  in
+  let rest1 =
+    match tokens with
+    | <<"id" | "status">, <<"id" | _>, tail>> -> tail
+    | _ -> tokens
+  in
+  match after_status rest1 with
+  | <"parsed" | accepts, tail> -> ok_p <"spec" | target, accepts> tail
+  | err -> err
+
+def parse_spec tokens =
+  match tokens with
+  | <<"id" | target>, <<"bytes" | _>, rest>> -> parse_spec_body target rest
+  | _ -> err_p "expected spec target and docstring"
+
+def parse_def exported is_rec tokens =
+  match tokens with
+  | <<"id" | name>, rest> ->
+      (match parse_params "=" rest with
+       | <"parsed" | params, tail> ->
+           (match parse_expr #expr (-1) 0 tail with
+            | <"parsed" | body, after> ->
+                ok_p <"def" | name, exported, is_rec, params, body> after
+            | err -> err)
+       | err -> err)
+  | _ -> err_p "expected definition name"
+
+def parse_top_item tokens =
+  match tokens with
+  | <"import", rest> -> parse_import rest
+  | <"spec", rest> -> parse_spec rest
+  | <"export", <"def", <"rec", rest>>> -> parse_def true true rest
+  | <"export", <"def", rest>> -> parse_def true false rest
+  | <"def", <"rec", rest>> -> parse_def false true rest
+  | <"def", rest> -> parse_def false false rest
+  | _ -> err_p "expected top-level import, spec, or def"
+
+export def parse_source_items source =
+  let rec go input acc =
+    match input with
+    | <> -> <"ok" | list_rev acc>
+    | _ ->
+        (match parse_top_item input with
+         | <"parsed" | item, rest> -> go rest (item :: acc)
+         | <"err" | msg> -> <"err" | msg>
+         | _ -> <"err" | "syntax error">)
+  in
+  match lex_with_cols source with
+  | <true, tokens> -> go tokens []
+  | <false, msg> -> <"err" | msg>
+  | _ -> <"err" | "lexical error">
+
+spec parse_source_items "Parse Tuna source into a type-preserving AST with §3.9 match arm columns."
+  status implemented
+  caps []
+  accept "parses lists, records, field access, and match" =
+    match parse_source_items "def f r xs = match xs with | [] -> r.x | h :: _ -> h + 1" with
+    | <"ok" | [<"def" | "f", false, false, ["r"; "xs"], _>]> -> true
+    | _ -> false
+  accept "handles dedented nested match arms without parens" =
+    let s =
+      "def classify a b =\n"
+      ++ "  match a with\n"
+      ++ "  | true -> match b with\n"
+      ++ "            | true -> 1\n"
+      ++ "            | false -> 2\n"
+      ++ "  | false -> 3\n"
+    in
+    match parse_source_items s with
+    | <"ok" | [<"def" | "classify", false, false, ["a"; "b"], <"e_match" | _, [_; _]>>]> -> true
+    | _ -> false

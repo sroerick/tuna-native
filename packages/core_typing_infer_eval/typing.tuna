@@ -1,0 +1,138 @@
+-- core/typing_infer_eval: expression AST and evaluation-step transition.
+-- Internal implementation package for core/typing.
+
+import "core/typing_kernel" [
+  ty_bool as k_ty_bool,
+  ty_nat as k_ty_nat,
+  ty_string as k_ty_string,
+  ty_tree as k_ty_tree,
+  ty_unit as k_ty_unit,
+  ty_var as k_ty_var,
+  ty_list as k_ty_list,
+  ty_fun as k_ty_fun,
+  ty_record as k_ty_record,
+  typing_env_extend as k_typing_env_extend,
+  typing_env_lookup as k_typing_env_lookup,
+  typing_instantiate as k_typing_instantiate,
+  typing_fields_unique as k_typing_fields_unique
+]
+
+def ty_bool = k_ty_bool
+def ty_nat = k_ty_nat
+def ty_string = k_ty_string
+def ty_tree = k_ty_tree
+def ty_unit = k_ty_unit
+def ty_var id = k_ty_var id
+def ty_list elem = k_ty_list elem
+def ty_fun dom cod = k_ty_fun dom cod
+def ty_record fields = k_ty_record fields
+def typing_env_extend name scheme env = k_typing_env_extend name scheme env
+def typing_env_lookup name env = k_typing_env_lookup name env
+def typing_instantiate scheme next_id = k_typing_instantiate scheme next_id
+def typing_fields_unique fields = k_typing_fields_unique fields
+
+export def te_bool b = <"e_bool" | b>
+export def te_nat n = <"e_nat" | n>
+export def te_string s = <"e_string" | s>
+export def te_tree t = <"e_tree" | t>
+export def te_unit = <"e_unit" |>
+export def te_var name = <"e_var" | name>
+export def te_lam param body = <"e_lam" | param, body>
+export def te_app fn_expr arg = <"e_app" | fn_expr, arg>
+export def te_let name value body = <"e_let" | name, value, body>
+export def te_let_rec name param body rest = <"e_let_rec" | name, param, body, rest>
+export def te_if cond then_expr else_expr = <"e_if" | cond, then_expr, else_expr>
+export def te_list exprs = <"e_list" | exprs>
+export def te_record fields = <"e_record" | fields>
+export def te_field record name = <"e_field" | record, name>
+export def te_ann expr ty = <"e_ann" | expr, ty>
+export def te_binop op left right = <"e_binop" | op, left, right>
+export def te_leaf = <"e_leaf" |>
+export def te_stem child = <"e_stem" | child>
+export def te_fork left right = <"e_fork" | left, right>
+
+export def typing_eval_step env subst next_id expr cont =
+  match expr with
+  | <"e_bool" | _> -> <"next" | <"#return" | ty_bool, subst, next_id, cont>>
+  | <"e_nat" | _> -> <"next" | <"#return" | ty_nat, subst, next_id, cont>>
+  | <"e_string" | _> -> <"next" | <"#return" | ty_string, subst, next_id, cont>>
+  | <"e_tree" | _> -> <"next" | <"#return" | ty_tree, subst, next_id, cont>>
+  | <"e_unit" |> -> <"next" | <"#return" | ty_unit, subst, next_id, cont>>
+  | <"e_leaf" |> -> <"next" | <"#return" | ty_tree, subst, next_id, cont>>
+  | <"e_var" | name> ->
+      (match typing_env_lookup name env with
+       | <"some" | scheme> ->
+           (match typing_instantiate scheme next_id with
+            | <ty, n2> -> <"next" | <"#return" | ty, subst, n2, cont>>
+            | _ -> <"done" | <"err" | <"invalid_scheme" | scheme>>>)
+       | _ -> <"done" | <"err" | <"unbound_variable" | name>>>)
+  | <"e_lam" | param, body> ->
+      let param_ty = ty_var next_id in
+      let env2 = typing_env_extend param <"scheme" | [], param_ty> env in
+      <"next" |
+        <"#eval" | env2, subst, next_id + 1, body, <"#k_lam" | param_ty> :: cont>>
+  | <"e_app" | fn_expr, arg_expr> ->
+      <"next" |
+        <"#eval" | env, subst, next_id, fn_expr, <"#k_app_fn" | env, arg_expr> :: cont>>
+  | <"e_let" | name, value_expr, body> ->
+      <"next" |
+        <"#eval" | env, subst, next_id, value_expr, <"#k_let" | env, name, body> :: cont>>
+  | <"e_let_rec" | name, param, body, rest> ->
+      let param_ty = ty_var next_id in
+      let ret_ty = ty_var (next_id + 1) in
+      let fn_ty = ty_fun param_ty ret_ty in
+      let env_body =
+        typing_env_extend param <"scheme" | [], param_ty>
+          (typing_env_extend name <"scheme" | [], fn_ty> env)
+      in
+      <"next" |
+        <"#eval" | env_body, subst, next_id + 2, body,
+          <"#k_let_rec" | env, name, fn_ty, ret_ty, rest> :: cont>>
+  | <"e_if" | cond, then_expr, else_expr> ->
+      <"next" |
+        <"#eval" | env, subst, next_id, cond,
+          <"#k_if_cond" | env, then_expr, else_expr> :: cont>>
+  | <"e_list" | exprs> ->
+      let elem_ty = ty_var next_id in
+      (match exprs with
+       | [] -> <"next" | <"#return" | ty_list elem_ty, subst, next_id + 1, cont>>
+       | expr :: rest ->
+           <"next" |
+             <"#eval" | env, subst, next_id + 1, expr,
+               <"#k_list" | env, elem_ty, rest> :: cont>>
+       | _ -> <"done" | <"err" | <"invalid_expression_list" |>>>)
+  | <"e_record" | fields> ->
+      (match typing_fields_unique fields with
+       | false -> <"done" | <"err" | <"duplicate_record_field" |>>>
+       | true ->
+           (match fields with
+            | [] -> <"next" | <"#return" | ty_record [], subst, next_id, cont>>
+            | <name, field_expr> :: rest ->
+                <"next" |
+                  <"#eval" | env, subst, next_id, field_expr,
+                    <"#k_record" | env, name, rest, []> :: cont>>
+            | _ -> <"done" | <"err" | <"invalid_record_fields" |>>>))
+  | <"e_field" | record_expr, name> ->
+      <"next" |
+        <"#eval" | env, subst, next_id, record_expr, <"#k_field" | name> :: cont>>
+  | <"e_ann" | annotated, expected> ->
+      <"next" |
+        <"#eval" | env, subst, next_id, annotated, <"#k_ann" | expected> :: cont>>
+  | <"e_binop" | op, left, right> ->
+      <"next" |
+        <"#eval" | env, subst, next_id, left,
+          <"#k_binop_left" | env, op, right> :: cont>>
+  | <"e_stem" | child> ->
+      <"next" |
+        <"#eval" | env, subst, next_id, child, <"#k_stem" |> :: cont>>
+  | <"e_fork" | left, right> ->
+      <"next" |
+        <"#eval" | env, subst, next_id, left, <"#k_fork_left" | env, right> :: cont>>
+  | _ -> <"done" | <"err" | <"invalid_expression" | expr>>>
+
+
+spec te_nat
+  "Expression constructors build tagged AST nodes."
+  status implemented
+  caps []
+  accept "nat literal" = te_nat 42 == <"e_nat" | 42>

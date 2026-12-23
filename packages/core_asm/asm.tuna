@@ -1,0 +1,618 @@
+-- core/asm: Pure-Tuna 2-pass label-resolving x86-64 assembler (caps []).
+-- Encodes x86-64 machine instructions directly into PackBytes without any
+-- external assembler or C toolchain.
+
+import "core/std" [kv_get, kv_set, list_rev]
+
+-- ── Fast O(1) Byte & Little-Endian Encoding ─────────────────────────────────
+
+def byte_table =
+  "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f"
+  ++ "\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f"
+  ++ "\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f"
+  ++ "\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\x3e\x3f"
+  ++ "\x40\x41\x42\x43\x44\x45\x46\x47\x48\x49\x4a\x4b\x4c\x4d\x4e\x4f"
+  ++ "\x50\x51\x52\x53\x54\x55\x56\x57\x58\x59\x5a\x5b\x5c\x5d\x5e\x5f"
+  ++ "\x60\x61\x62\x63\x64\x65\x66\x67\x68\x69\x6a\x6b\x6c\x6d\x6e\x6f"
+  ++ "\x70\x71\x72\x73\x74\x75\x76\x77\x78\x79\x7a\x7b\x7c\x7d\x7e\x7f"
+  ++ "\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f"
+  ++ "\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f"
+  ++ "\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf"
+  ++ "\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf"
+  ++ "\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf"
+  ++ "\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf"
+  ++ "\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef"
+  ++ "\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff"
+
+def low_byte n =
+  let r = n % 256 in
+  match r < 0 with | true -> r + 256 | false -> r
+
+export def byte_of n =
+  prim("bytes.slice", byte_table, low_byte n, 1)
+
+export def u16_le n =
+  let b0 = low_byte n in
+  let n1 = (n - b0) / 256 in
+  byte_of b0 ++ byte_of n1
+
+export def u32_le n =
+  let b0 = low_byte n in
+  let n1 = (n - b0) / 256 in
+  let b1 = low_byte n1 in
+  let n2 = (n1 - b1) / 256 in
+  let b2 = low_byte n2 in
+  let n3 = (n2 - b2) / 256 in
+  byte_of b0 ++ byte_of b1 ++ byte_of b2 ++ byte_of n3
+
+export def u64_le n =
+  let b0 = low_byte n in
+  let n1 = (n - b0) / 256 in
+  let b1 = low_byte n1 in
+  let n2 = (n1 - b1) / 256 in
+  let b2 = low_byte n2 in
+  let n3 = (n2 - b2) / 256 in
+  let b3 = low_byte n3 in
+  let n4 = (n3 - b3) / 256 in
+  byte_of b0 ++ byte_of b1 ++ byte_of b2 ++ byte_of b3 ++ u32_le n4
+
+export def zero_bytes n =
+  let rec go rem acc =
+    match rem <= 0 with
+    | true -> acc
+    | false ->
+        (match rem >= 8 with
+         | true -> go (rem - 8) (acc ++ "\x00\x00\x00\x00\x00\x00\x00\x00")
+         | false -> go (rem - 1) (acc ++ "\x00"))
+  in
+  go n ""
+
+-- ── 2-Pass Label-Resolving Assembler ────────────────────────────────────────
+-- Items:
+--   <"bytes" | bs>
+--   <"space" | n>
+--   <"align" | n>
+--   <"label" | name>
+--   <"rel32" | prefix, target>
+--   <"abs64" | prefix, target>
+
+export def align_pad addr a =
+  let r = addr % a in
+  match r == 0 with | true -> 0 | false -> a - r
+
+def item_size addr item =
+  match item with
+  | <"bytes" | bs> -> prim("bytes.len", bs)
+  | <"rel32" | pfx, _> -> prim("bytes.len", pfx) + 4
+  | <"label" | _> -> 0
+  | <"abs64" | pfx, _> -> prim("bytes.len", pfx) + 8
+  | <"align" | a> -> align_pad addr a
+  | <"space" | n> -> n
+  | _ -> 0
+
+def bucket_of k =
+  let n = prim("bytes.len", k) in
+  let b = (prim("bytes.at", k, n - 1) + n * 3) % 16 in
+  match b < 0 with | true -> b + 16 | false -> b
+
+def trie_get_leaf b node =
+  let g1 x = match x with | <l, r> -> (match b >= 8 with | true -> r | false -> l) | _ -> <> in
+  let b2 = b % 8 in
+  let g2 x = match x with | <l, r> -> (match b2 >= 4 with | true -> r | false -> l) | _ -> <> in
+  let b3 = b % 4 in
+  let g3 x = match x with | <l, r> -> (match b3 >= 2 with | true -> r | false -> l) | _ -> <> in
+  let b4 = b % 2 in
+  let g4 x = match x with | <l, r> -> (match b4 == 1 with | true -> r | false -> l) | _ -> [] in
+  g4 (g3 (g2 (g1 node)))
+
+def trie_upd bit upd node =
+  match node with
+  | <l, r> -> (match bit with | true -> <l, upd r> | false -> <upd l, r>)
+  | _ -> (match bit with | true -> <<>, upd <>> | false -> <upd <>, <>>)
+
+def trie_set b k v node =
+  let s4 x =
+    match x with
+    | <l, r> -> (match b % 2 == 1 with | true -> <l, kv_set k v r> | false -> <kv_set k v l, r>)
+    | _ -> (match b % 2 == 1 with | true -> <[], kv_set k v []> | false -> <kv_set k v [], []>)
+  in
+  let s3 = trie_upd ((b % 4) >= 2) s4 in
+  let s2 = trie_upd ((b % 8) >= 4) s3 in
+  trie_upd (b >= 8) s2 node
+
+def rec pair_pass acc xs =
+  match xs with
+  | [] -> list_rev acc
+  | [ x ] -> list_rev (x :: acc)
+  | a :: b :: rest -> pair_pass ((a ++ b) :: acc) rest
+
+def rec concat_balanced xs =
+  match xs with
+  | [] -> ""
+  | [ x ] -> x
+  | _ -> concat_balanced (pair_pass [] xs)
+
+export def asm_labels base items =
+  let rec go addr tbl xs =
+    match xs with
+    | [] -> <"ok" | addr - base, tbl>
+    | item :: rest ->
+        let sz = item_size addr item in
+        let tbl2 =
+          match item with
+          | <"label" | name> -> kv_set name addr tbl
+          | _ -> tbl
+        in
+        go (addr + sz) tbl2 rest
+  in
+  go base [] items
+
+export def asm_find tbl name =
+  match kv_get name tbl with
+  | <"some" | addr> -> addr
+  | _ -> 0
+
+export def asm_emit tbl base items =
+  let rec go addr acc xs =
+    match xs with
+    | [] -> acc
+    | item :: rest ->
+        let sz = item_size addr item in
+        let chunk =
+          match item with
+          | <"bytes" | bs> -> bs
+          | <"space" | _> -> ""
+          | <"align" | a> -> zero_bytes (align_pad addr a)
+          | <"label" | _> -> ""
+          | <"rel32" | pfx, tgt> ->
+              let taddr = asm_find tbl tgt in
+              pfx ++ u32_le (taddr - (addr + sz))
+          | <"abs64" | pfx, tgt> ->
+              let taddr = asm_find tbl tgt in
+              pfx ++ u64_le taddr
+          | _ -> ""
+        in
+        go (addr + sz) (acc ++ chunk) rest
+  in
+  go base "" items
+
+export def asm_assemble base items =
+  match asm_labels base items with
+  | <"ok" | memsz, tbl> -> <"ok" | asm_emit tbl base items, memsz, tbl>
+  | err -> err
+
+export def asm_labels_fast base items =
+  let rec go addr tbl xs =
+    match xs with
+    | [] -> <"ok" | addr - base, tbl>
+    | item :: rest ->
+        let sz = item_size addr item in
+        let tbl2 =
+          match item with
+          | <"label" | name> -> trie_set (bucket_of name) name addr tbl
+          | _ -> tbl
+        in
+        go (addr + sz) tbl2 rest
+  in
+  go base <> items
+
+export def asm_find_fast tbl name =
+  let xs = trie_get_leaf (bucket_of name) tbl in
+  match kv_get name xs with
+  | <"some" | addr> -> addr
+  | _ -> 0
+
+export def asm_emit_fast tbl base items =
+  let rec go addr blk cnt blks xs =
+    match xs with
+    | [] ->
+        let all = match prim("bytes.len", blk) == 0 with | true -> blks | false -> blk :: blks in
+        concat_balanced (list_rev all)
+    | item :: rest ->
+        let sz = item_size addr item in
+        let chunk =
+          match item with
+          | <"bytes" | bs> -> bs
+          | <"rel32" | pfx, tgt> ->
+              let taddr = asm_find_fast tbl tgt in
+              pfx ++ u32_le (taddr - (addr + sz))
+          | <"label" | _> -> ""
+          | <"abs64" | pfx, tgt> ->
+              let taddr = asm_find_fast tbl tgt in
+              pfx ++ u64_le taddr
+          | <"align" | a> -> zero_bytes (align_pad addr a)
+          | _ -> ""
+        in
+        (match prim("bytes.len", chunk) == 0 with
+         | true -> go (addr + sz) blk cnt blks rest
+         | false ->
+             let blk2 = blk ++ chunk in
+             let cnt2 = cnt + 1 in
+             (match cnt2 >= 32 with
+              | true -> go (addr + sz) "" 0 (blk2 :: blks) rest
+              | false -> go (addr + sz) blk2 cnt2 blks rest))
+  in
+  go base "" 0 [] items
+
+export def asm_assemble_fast base items =
+  match asm_labels_fast base items with
+  | <"ok" | memsz, tbl> -> <"ok" | asm_emit_fast tbl base items, memsz, tbl>
+  | err -> err
+
+export def asm_pack_items items =
+  let rec go blk cnt acc xs =
+    match xs with
+    | [] ->
+        let acc2 = match blk == "" with | true -> acc | false -> <"bytes" | blk> :: acc in
+        list_rev acc2
+    | <"bytes" | bs> :: rest ->
+        let blk2 = blk ++ bs in
+        let cnt2 = cnt + 1 in
+        (match cnt2 >= 16 with
+         | true -> go "" 0 (<"bytes" | blk2> :: acc) rest
+         | false -> go blk2 cnt2 acc rest)
+    | item :: rest ->
+        let acc2 = match blk == "" with | true -> acc | false -> <"bytes" | blk> :: acc in
+        go "" 0 (item :: acc2) rest
+  in
+  go "" 0 [] items
+
+-- ── x86-64 Registers & Encoders ─────────────────────────────────────────────
+
+export def rax = 0
+export def rcx = 1
+export def rdx = 2
+export def rbx = 3
+export def rsp = 4
+export def rbp = 5
+export def rsi = 6
+export def rdi = 7
+export def r8  = 8
+export def r9  = 9
+export def r10 = 10
+export def r11 = 11
+export def r12 = 12
+export def r13 = 13
+export def r14 = 14
+export def r15 = 15
+
+def rhi r = match r >= 8 with | true -> 1 | false -> 0
+def rlo r = r % 8
+
+def rex w r x b = byte_of (64 + w * 8 + r * 4 + x * 2 + b)
+def modrm md reg rm = byte_of (md * 64 + rlo reg * 8 + rlo rm)
+def sib sc idx base = byte_of (sc * 64 + rlo idx * 8 + rlo base)
+
+export def x_bytes bs = <"bytes" | bs>
+export def x_label name = <"label" | name>
+export def x_space n = <"space" | n>
+export def x_align n = <"align" | n>
+
+export def x_mov_imm64 r imm =
+  <"bytes" | rex 1 0 0 (rhi r) ++ byte_of (184 + rlo r) ++ u64_le imm>
+
+export def x_mov_abs64 r lbl =
+  <"abs64" | rex 1 0 0 (rhi r) ++ byte_of (184 + rlo r), lbl>
+
+export def x_mov_rr dst src =
+  <"bytes" | rex 1 (rhi src) 0 (rhi dst) ++ "\x89" ++ modrm 3 src dst>
+
+export def x_add_rr dst src =
+  <"bytes" | rex 1 (rhi src) 0 (rhi dst) ++ "\x01" ++ modrm 3 src dst>
+
+export def x_sub_rr dst src =
+  <"bytes" | rex 1 (rhi src) 0 (rhi dst) ++ "\x29" ++ modrm 3 src dst>
+
+export def x_imul_rr dst src =
+  <"bytes" | rex 1 (rhi dst) 0 (rhi src) ++ "\x0f\xaf" ++ modrm 3 dst src>
+
+export def x_cqo = <"bytes" | "\x48\x99">
+
+export def x_idiv_r r =
+  <"bytes" | rex 1 0 0 (rhi r) ++ "\xf7" ++ modrm 3 7 r>
+
+export def x_cmp_rr a b =
+  <"bytes" | rex 1 (rhi b) 0 (rhi a) ++ "\x39" ++ modrm 3 b a>
+
+export def x_test_rr a b =
+  <"bytes" | rex 1 (rhi b) 0 (rhi a) ++ "\x85" ++ modrm 3 b a>
+
+export def x_add_ri dst imm =
+  <"bytes" | rex 1 0 0 (rhi dst) ++ "\x81" ++ modrm 3 0 dst ++ u32_le imm>
+
+export def x_sub_ri dst imm =
+  <"bytes" | rex 1 0 0 (rhi dst) ++ "\x81" ++ modrm 3 5 dst ++ u32_le imm>
+
+export def x_shl_ri dst imm =
+  <"bytes" | rex 1 0 0 (rhi dst) ++ "\xc1" ++ modrm 3 4 dst ++ byte_of imm>
+
+-- Set rax = 1 if condition holds, else 0 (cc: 148=eq, 156=lt, 158=le)
+export def x_setcc_rax cc =
+  <"bytes" | "\x0f" ++ byte_of cc ++ "\xc0\x48\x0f\xb6\xc0">
+
+export def x_push r =
+  match r >= 8 with
+  | true -> <"bytes" | "\x41" ++ byte_of (80 + rlo r)>
+  | false -> <"bytes" | byte_of (80 + rlo r)>
+
+export def x_pop r =
+  match r >= 8 with
+  | true -> <"bytes" | "\x41" ++ byte_of (88 + rlo r)>
+  | false -> <"bytes" | byte_of (88 + rlo r)>
+
+-- mov dst, [base + disp32] (supports rsp/r12 via SIB)
+export def x_load_disp dst base disp =
+  let pfx = rex 1 (rhi dst) 0 (rhi base) ++ "\x8b" in
+  match rlo base == 4 with
+  | true -> <"bytes" | pfx ++ modrm 2 dst 4 ++ sib 0 4 base ++ u32_le disp>
+  | false -> <"bytes" | pfx ++ modrm 2 dst base ++ u32_le disp>
+
+-- mov [base + disp32], src (supports rsp/r12 via SIB)
+export def x_store_disp base disp src =
+  let pfx = rex 1 (rhi src) 0 (rhi base) ++ "\x89" in
+  match rlo base == 4 with
+  | true -> <"bytes" | pfx ++ modrm 2 src 4 ++ sib 0 4 base ++ u32_le disp>
+  | false -> <"bytes" | pfx ++ modrm 2 src base ++ u32_le disp>
+
+-- mov dst, [base + idx*8] (SIB scaled addressing for Fortran / Cache-Blocked arrays)
+-- Uses disp8=0 when rlo base == 5 (rbp/r13) so encoding is always valid.
+export def x_load_sib8 dst base idx =
+  let pfx = rex 1 (rhi dst) (rhi idx) (rhi base) ++ "\x8b" in
+  match rlo base == 5 with
+  | true -> <"bytes" | pfx ++ modrm 1 dst 4 ++ sib 3 idx base ++ "\x00">
+  | false -> <"bytes" | pfx ++ modrm 0 dst 4 ++ sib 3 idx base>
+
+-- mov [base + idx*8], src
+export def x_store_sib8 base idx src =
+  let pfx = rex 1 (rhi src) (rhi idx) (rhi base) ++ "\x89" in
+  match rlo base == 5 with
+  | true -> <"bytes" | pfx ++ modrm 1 src 4 ++ sib 3 idx base ++ "\x00">
+  | false -> <"bytes" | pfx ++ modrm 0 src 4 ++ sib 3 idx base>
+
+export def x_jmp lbl = <"rel32" | "\xe9", lbl>
+export def x_jz lbl  = <"rel32" | "\x0f\x84", lbl>
+export def x_jnz lbl = <"rel32" | "\x0f\x85", lbl>
+export def x_jl lbl  = <"rel32" | "\x0f\x8c", lbl>
+export def x_jge lbl = <"rel32" | "\x0f\x8d", lbl>
+export def x_call lbl = <"rel32" | "\xe8", lbl>
+export def x_ret = <"bytes" | "\xc3">
+export def x_syscall = <"bytes" | "\x0f\x05">
+
+-- ── 32-bit, Bitwise, Rotate, Bswap & Byte-Indexed Ops (for SHA-256 & Rim) ──
+
+def rex32 r x b =
+  match r == 0 && x == 0 && b == 0 with
+  | true -> ""
+  | false -> rex 0 r x b
+
+export def x_mov32_imm r imm =
+  <"bytes" | rex32 0 0 (rhi r) ++ byte_of (184 + rlo r) ++ u32_le imm>
+
+export def x_mov32_rr dst src =
+  <"bytes" | rex32 (rhi src) 0 (rhi dst) ++ "\x89" ++ modrm 3 src dst>
+
+export def x_add32_rr dst src =
+  <"bytes" | rex32 (rhi src) 0 (rhi dst) ++ "\x01" ++ modrm 3 src dst>
+
+export def x_xor32_rr dst src =
+  <"bytes" | rex32 (rhi src) 0 (rhi dst) ++ "\x31" ++ modrm 3 src dst>
+
+export def x_and32_rr dst src =
+  <"bytes" | rex32 (rhi src) 0 (rhi dst) ++ "\x21" ++ modrm 3 src dst>
+
+export def x_or32_rr dst src =
+  <"bytes" | rex32 (rhi src) 0 (rhi dst) ++ "\x09" ++ modrm 3 src dst>
+
+export def x_not32_r r =
+  <"bytes" | rex32 0 0 (rhi r) ++ "\xf7" ++ modrm 3 2 r>
+
+export def x_ror32_ri dst imm =
+  <"bytes" | rex32 0 0 (rhi dst) ++ "\xc1" ++ modrm 3 1 dst ++ byte_of imm>
+
+export def x_shr32_ri dst imm =
+  <"bytes" | rex32 0 0 (rhi dst) ++ "\xc1" ++ modrm 3 5 dst ++ byte_of imm>
+
+export def x_bswap32_r r =
+  <"bytes" | rex32 0 0 (rhi r) ++ "\x0f" ++ byte_of (200 + rlo r)>
+
+export def x_load32_disp dst base disp =
+  let pfx = rex32 (rhi dst) 0 (rhi base) ++ "\x8b" in
+  match rlo base == 4 with
+  | true -> <"bytes" | pfx ++ modrm 2 dst 4 ++ sib 0 4 base ++ u32_le disp>
+  | false -> <"bytes" | pfx ++ modrm 2 dst base ++ u32_le disp>
+
+export def x_store32_disp base disp src =
+  let pfx = rex32 (rhi src) 0 (rhi base) ++ "\x89" in
+  match rlo base == 4 with
+  | true -> <"bytes" | pfx ++ modrm 2 src 4 ++ sib 0 4 base ++ u32_le disp>
+  | false -> <"bytes" | pfx ++ modrm 2 src base ++ u32_le disp>
+
+export def x_load32_sib4 dst base idx =
+  let pfx = rex32 (rhi dst) (rhi idx) (rhi base) ++ "\x8b" in
+  match rlo base == 5 with
+  | true -> <"bytes" | pfx ++ modrm 1 dst 4 ++ sib 2 idx base ++ "\x00">
+  | false -> <"bytes" | pfx ++ modrm 0 dst 4 ++ sib 2 idx base>
+
+export def x_store32_sib4 base idx src =
+  let pfx = rex32 (rhi src) (rhi idx) (rhi base) ++ "\x89" in
+  match rlo base == 5 with
+  | true -> <"bytes" | pfx ++ modrm 1 src 4 ++ sib 2 idx base ++ "\x00">
+  | false -> <"bytes" | pfx ++ modrm 0 src 4 ++ sib 2 idx base>
+
+export def x_xor_rr dst src =
+  <"bytes" | rex 1 (rhi src) 0 (rhi dst) ++ "\x31" ++ modrm 3 src dst>
+
+export def x_and_rr dst src =
+  <"bytes" | rex 1 (rhi src) 0 (rhi dst) ++ "\x21" ++ modrm 3 src dst>
+
+export def x_or_rr dst src =
+  <"bytes" | rex 1 (rhi src) 0 (rhi dst) ++ "\x09" ++ modrm 3 src dst>
+
+export def x_shr_ri dst imm =
+  <"bytes" | rex 1 0 0 (rhi dst) ++ "\xc1" ++ modrm 3 5 dst ++ byte_of imm>
+
+export def x_and_ri dst imm =
+  <"bytes" | rex 1 0 0 (rhi dst) ++ "\x81" ++ modrm 3 4 dst ++ u32_le imm>
+
+-- movzx dst64, byte [base + idx]
+export def x_load_u8_sib1 dst base idx =
+  let pfx = rex 1 (rhi dst) (rhi idx) (rhi base) ++ "\x0f\xb6" in
+  match rlo base == 5 with
+  | true -> <"bytes" | pfx ++ modrm 1 dst 4 ++ sib 0 idx base ++ "\x00">
+  | false -> <"bytes" | pfx ++ modrm 0 dst 4 ++ sib 0 idx base>
+
+-- mov byte [base + idx], src8 (always emits REX so sil/dil/bpl/spl encode uniformly)
+export def x_store_u8_sib1 base idx src =
+  let pfx = rex 0 (rhi src) (rhi idx) (rhi base) ++ "\x88" in
+  match rlo base == 5 with
+  | true -> <"bytes" | pfx ++ modrm 1 src 4 ++ sib 0 idx base ++ "\x00">
+  | false -> <"bytes" | pfx ++ modrm 0 src 4 ++ sib 0 idx base>
+
+-- movzx dst64, byte [base + disp32]
+export def x_load_u8_disp dst base disp =
+  let pfx = rex 1 (rhi dst) 0 (rhi base) ++ "\x0f\xb6" in
+  match rlo base == 4 with
+  | true -> <"bytes" | pfx ++ modrm 2 dst 4 ++ sib 0 4 base ++ u32_le disp>
+  | false -> <"bytes" | pfx ++ modrm 2 dst base ++ u32_le disp>
+
+-- mov byte [base + disp32], src8
+export def x_store_u8_disp base disp src =
+  let pfx = rex 0 (rhi src) 0 (rhi base) ++ "\x88" in
+  match rlo base == 4 with
+  | true -> <"bytes" | pfx ++ modrm 2 src 4 ++ sib 0 4 base ++ u32_le disp>
+  | false -> <"bytes" | pfx ++ modrm 2 src base ++ u32_le disp>
+
+-- ── Extended 64-bit ALU, Shifts, Unsigned/Signed Branches, Indirect Calls ──
+
+export def x_or_ri dst imm =
+  <"bytes" | rex 1 0 0 (rhi dst) ++ "\x81" ++ modrm 3 1 dst ++ u32_le imm>
+
+export def x_xor_ri dst imm =
+  <"bytes" | rex 1 0 0 (rhi dst) ++ "\x81" ++ modrm 3 6 dst ++ u32_le imm>
+
+export def x_cmp_ri a imm =
+  <"bytes" | rex 1 0 0 (rhi a) ++ "\x81" ++ modrm 3 7 a ++ u32_le imm>
+
+export def x_test_ri a imm =
+  <"bytes" | rex 1 0 0 (rhi a) ++ "\xf7" ++ modrm 3 0 a ++ u32_le imm>
+
+export def x_sar_ri dst imm =
+  <"bytes" | rex 1 0 0 (rhi dst) ++ "\xc1" ++ modrm 3 7 dst ++ byte_of imm>
+
+export def x_shl_cl dst =
+  <"bytes" | rex 1 0 0 (rhi dst) ++ "\xd3" ++ modrm 3 4 dst>
+
+export def x_shr_cl dst =
+  <"bytes" | rex 1 0 0 (rhi dst) ++ "\xd3" ++ modrm 3 5 dst>
+
+export def x_sar_cl dst =
+  <"bytes" | rex 1 0 0 (rhi dst) ++ "\xd3" ++ modrm 3 7 dst>
+
+export def x_neg_r r =
+  <"bytes" | rex 1 0 0 (rhi r) ++ "\xf7" ++ modrm 3 3 r>
+
+export def x_not_r r =
+  <"bytes" | rex 1 0 0 (rhi r) ++ "\xf7" ++ modrm 3 2 r>
+
+export def x_mul_r r =
+  <"bytes" | rex 1 0 0 (rhi r) ++ "\xf7" ++ modrm 3 4 r>
+
+export def x_div_r r =
+  <"bytes" | rex 1 0 0 (rhi r) ++ "\xf7" ++ modrm 3 6 r>
+
+export def x_imul_ri dst src imm =
+  <"bytes" | rex 1 (rhi dst) 0 (rhi src) ++ "\x69" ++ modrm 3 dst src ++ u32_le imm>
+
+export def x_jb lbl  = <"rel32" | "\x0f\x82", lbl>
+export def x_jae lbl = <"rel32" | "\x0f\x83", lbl>
+export def x_jbe lbl = <"rel32" | "\x0f\x86", lbl>
+export def x_ja lbl  = <"rel32" | "\x0f\x87", lbl>
+export def x_jle lbl = <"rel32" | "\x0f\x8e", lbl>
+export def x_jg lbl  = <"rel32" | "\x0f\x8f", lbl>
+
+export def x_call_r r =
+  let pfx = match r >= 8 with | true -> rex 0 0 0 1 | false -> "" in
+  <"bytes" | pfx ++ "\xff" ++ modrm 3 2 r>
+
+export def x_jmp_r r =
+  let pfx = match r >= 8 with | true -> rex 0 0 0 1 | false -> "" in
+  <"bytes" | pfx ++ "\xff" ++ modrm 3 4 r>
+
+export def x_load_sib1 dst base idx =
+  let pfx = rex 1 (rhi dst) (rhi idx) (rhi base) ++ "\x8b" in
+  match rlo base == 5 with
+  | true -> <"bytes" | pfx ++ modrm 1 dst 4 ++ sib 0 idx base ++ "\x00">
+  | false -> <"bytes" | pfx ++ modrm 0 dst 4 ++ sib 0 idx base>
+
+export def x_store_sib1 base idx src =
+  let pfx = rex 1 (rhi src) (rhi idx) (rhi base) ++ "\x89" in
+  match rlo base == 5 with
+  | true -> <"bytes" | pfx ++ modrm 1 src 4 ++ sib 0 idx base ++ "\x00">
+  | false -> <"bytes" | pfx ++ modrm 0 src 4 ++ sib 0 idx base>
+
+export def x_load32_sib1 dst base idx =
+  let pfx = rex32 (rhi dst) (rhi idx) (rhi base) ++ "\x8b" in
+  match rlo base == 5 with
+  | true -> <"bytes" | pfx ++ modrm 1 dst 4 ++ sib 0 idx base ++ "\x00">
+  | false -> <"bytes" | pfx ++ modrm 0 dst 4 ++ sib 0 idx base>
+
+export def x_store32_sib1 base idx src =
+  let pfx = rex32 (rhi src) (rhi idx) (rhi base) ++ "\x89" in
+  match rlo base == 5 with
+  | true -> <"bytes" | pfx ++ modrm 1 src 4 ++ sib 0 idx base ++ "\x00">
+  | false -> <"bytes" | pfx ++ modrm 0 src 4 ++ sib 0 idx base>
+
+export def x_movzx_u32_rr dst src = x_mov32_rr dst src
+
+export def x_bswap64_r r =
+  <"bytes" | rex 1 0 0 (rhi r) ++ "\x0f" ++ byte_of (200 + rlo r)>
+
+-- ── Specs ───────────────────────────────────────────────────────────────────
+
+spec asm_assemble
+  "2-pass x86-64 assembler resolves forward/backward rel32 jumps, abs64 refs, and BSS space."
+  status implemented
+  caps []
+  accept "u32_le encodes positive and negative two's complement" =
+    u32_le 1 == "\x01\x00\x00\x00"
+    && u32_le (-5) == "\xfb\xff\xff\xff"
+  accept "backward jump resolves to rel32 = -5" =
+    match asm_assemble 4096 [x_bytes "\x90"; x_label "back"; x_jmp "back"] with
+    | <"ok" | bs, 6, _> -> bs == "\x90\xe9\xfb\xff\xff\xff"
+    | _ -> false
+  accept "forward jump across nop resolves to rel32 = +1" =
+    match asm_assemble 4096 [x_jmp "on"; x_bytes "\x90"; x_label "on"] with
+    | <"ok" | bs, 6, _> -> bs == "\xe9\x01\x00\x00\x00\x90"
+    | _ -> false
+  accept "space advances memsz without emitting file bytes" =
+    match asm_assemble 4096 [x_bytes "\x90"; x_space 16; x_label "end"] with
+    | <"ok" | bs, 17, tbl> -> prim("bytes.len", bs) == 1 && asm_find tbl "end" == 4113
+    | _ -> false
+  accept "extended encoders emit exact x86-64 machine bytes" =
+    match asm_assemble 4096 [
+      x_cmp_ri r12 10;
+      x_shl_cl r8;
+      x_neg_r r9;
+      x_call_r r14;
+      x_bswap64_r rax;
+      x_label "done";
+      x_ja "done"
+    ] with
+    | <"ok" | bs, 25, _> ->
+        prim("bytes.slice", bs, 0, 7) == "\x49\x81\xfc\x0a\x00\x00\x00"
+        && prim("bytes.slice", bs, 7, 3) == "\x49\xd3\xe0"
+        && prim("bytes.slice", bs, 10, 3) == "\x49\xf7\xd9"
+        && prim("bytes.slice", bs, 13, 3) == "\x41\xff\xd6"
+        && prim("bytes.slice", bs, 16, 3) == "\x48\x0f\xc8"
+        && prim("bytes.slice", bs, 19, 6) == "\x0f\x87\xfa\xff\xff\xff"
+    | _ -> false
+  accept "asm_assemble_fast matches asm_assemble" =
+    let prog = [x_jmp "on"; x_bytes "\x90"; x_label "on"; x_jmp "on"] in
+    match <asm_assemble 4096 prog, asm_assemble_fast 4096 prog> with
+    | < <"ok" | b1, m1, _>, <"ok" | b2, m2, _> > -> b1 == b2 && m1 == m2
+    | _ -> false
+  accept "asm_pack_items preserves assembled bytes" =
+    let prog = [x_bytes "\x90"; x_bytes "\x90"; x_jmp "on"; x_bytes "\x90"; x_bytes "\xc3"; x_label "on"] in
+    match <asm_assemble 4096 prog, asm_assemble_fast 4096 (asm_pack_items prog)> with
+    | < <"ok" | b1, m1, _>, <"ok" | b2, m2, _> > -> b1 == b2 && m1 == m2
+    | _ -> false

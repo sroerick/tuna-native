@@ -1,0 +1,59 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+bin/tuna prove examples/core_laws.tpf > "$work/out"
+grep -Fx '  QED  k-node-beta' "$work/out"
+grep -Fx '  QED  ind-id-universal' "$work/out"
+grep -Fx 'proved 9 theorem(s) in examples/core_laws.tpf' "$work/out"
+
+cat > "$work/bad.tpf" <<'TPF'
+(theorem bogus (forall (x y) (= (K x y) y)) (reduce))
+TPF
+if bin/tuna prove "$work/bad.tpf" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected prove to reject bogus theorem' >&2
+  exit 1
+fi
+[[ ! -s $work/stdout ]]
+grep -F 'prove FAILED (bogus):' "$work/stderr"
+
+cat > "$work/unterminated.tpf" <<'TPF'
+(theorem broken (= 0 0)
+TPF
+if bin/tuna prove "$work/unterminated.tpf" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected prove to reject malformed proof script' >&2
+  exit 1
+fi
+[[ ! -s $work/stdout ]]
+grep -F 'prove FAILED (<parse>):' "$work/stderr"
+
+cat > "$work/knv.tpf" <<'TPF'
+(theorem k-nonval-y (forall (f z x) (= ((k-node (f z)) x) (f z))) (beta-k))
+TPF
+if bin/tuna prove "$work/knv.tpf" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected prove to reject non-value beta-k body' >&2
+  exit 1
+fi
+grep -F 'prove FAILED (k-nonval-y): kernel_rejected_proof' "$work/stderr"
+
+cat > "$work/unbound.tpf" <<'TPF'
+(theorem misspelled-binder (forall (z) (= x x)) (refl))
+TPF
+if bin/tuna prove "$work/unbound.tpf" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected prove to reject unbound variable in forall theorem' >&2
+  exit 1
+fi
+grep -F 'prove FAILED (misspelled-binder): unbound_var_in_stmt' "$work/stderr"
+
+cat > "$work/dup_case.tpf" <<'TPF'
+(theorem dup-case (forall (x) (= (id x) x)) (cases x (a a r) (reduce) (reduce) (reduce)))
+TPF
+if bin/tuna prove "$work/dup_case.tpf" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected prove to reject duplicate branch variables in cases' >&2
+  exit 1
+fi
+grep -F 'prove FAILED (dup-case): kernel_rejected_proof' "$work/stderr"
+
+echo 'Native prove checks passed'

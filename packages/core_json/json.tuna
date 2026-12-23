@@ -1,0 +1,460 @@
+-- core/json: Pure Tuna JSON encoder, parser, and accessors over PackBytes.
+-- Imports core/std and core/utf8; 100% pure Tree Calculus (caps [], zero OCaml JSON rim).
+--
+-- JSON value representation (first-class rose trees):
+--   <"jnull" |>
+--   <"jbool" | true | false>
+--   <"jint"  | n>
+--   <"jstr"  | s>
+--   <"jarr"  | [v1; v2; ...]>
+--   <"jobj"  | [<k1, v1>; <k2, v2>; ...]>
+
+import "core/std" [list_map, list_rev, bytes_join, kv_get]
+import "core/utf8" [utf8_encode]
+
+spec json_parse
+  "Pure Tuna PackBytes JSON encoder, recursive-descent parser, and accessors (caps [])."
+  status implemented
+  caps []
+  accept "escapes quotes, backslashes, and control chars" =
+    json_escape "a\"b\\c\nd\te" == "a\\\"b\\\\c\\nd\\te"
+  accept "encodes nested object, array, ints, bools, null" =
+    let doc =
+      <"jobj" | [
+        <"name", <"jstr" | "tcvm">>;
+        <"ok", <"jbool" | true>>;
+        <"nums", <"jarr" | [ <"jint" | 1>; <"jint" | -2>; <"jnull" |> ]>>
+      ]>
+    in
+    json_encode doc == "{\"name\":\"tcvm\",\"ok\":true,\"nums\":[1,-2,null]}"
+  accept "roundtrips nested JSON through parse and accessors" =
+    let raw = " { \"engine\" : \"tcvm\" , \"ver\" : 2 , \"items\" : [ true , false , null , \"hi\\nthere\" ] } " in
+    match json_parse raw with
+    | <"ok" | obj> ->
+        json_as_str (json_get "engine" obj) == <"some" | "tcvm">
+        && json_as_int (json_get "ver" obj) == <"some" | 2>
+        && (match json_get "items" obj with
+            | <"some" | <"jarr" | [ <"jbool" | true>; <"jbool" | false>; <"jnull" |>; <"jstr" | s> ]>> ->
+                s == "hi\nthere"
+            | _ -> false)
+    | _ -> false
+  accept "rejects malformed JSON loudly" =
+    match json_parse "{\"a\": }" with
+    | <"err" | _> ->
+        (match json_parse "123 trailing" with
+         | <"err" | _> -> true
+         | _           -> false)
+    | _ -> false
+  accept "ergonomic constructors and typed field extractors" =
+    let doc = jobj [ <"name", jstr "tcvm">; <"count", jint 7>; <"ok", jbool true> ] in
+    jget_str "name" doc == <"some" | "tcvm">
+    && jget_int "count" doc == <"some" | 7>
+    && jget_bool "ok" doc == <"some" | true>
+    && jget_str "missing" doc == <"none" |>
+  accept "parses \\uXXXX unicode escapes from Python/JS JSON encoders" =
+    match json_parse "{\"a\":\"hi\\u0020\\u0041\\u2014\\u2192\\u00d7ok\"}" with
+    | <"ok" | obj> ->
+        jget_str "a" obj == <"some" | "hi A—→×ok">
+    | _ -> false
+  accept "escaped and literal Unicode agree, including object keys and surrogate pairs" =
+    json_parse "\"\\u00e9\\u6771\\ud83d\\ude80\"" == json_parse "\"é東🚀\""
+    && json_parse "{\"\\u00e9\":\"\\u00a0\"}" == <"ok" | <"jobj" | [<"é", <"jstr" | "\xc2\xa0">>]>>
+  accept "Unicode escapes reject invalid hex and unpaired surrogates" =
+    json_parse "\"\\u00gg\"" == <"err" | "invalid_unicode_escape">
+    && json_parse "\"\\ud800\"" == <"err" | "invalid_unicode_escape">
+    && json_parse "\"\\udc00\"" == <"err" | "invalid_unicode_escape">
+    && json_parse "\"\\ud800\\u0041\"" == <"err" | "invalid_unicode_escape">
+  accept "escaped controls preserve bytes and re-encode as valid JSON" =
+    json_parse "\"\\u0000\\b\\f\"" == <"ok" | <"jstr" | "\x00\x08\x0c">>
+    && json_encode (jstr "\x00\x08\x0c\x1f") == "\"\\u0000\\b\\f\\u001f\""
+  accept "parses decimal and scientific numbers while keeping integer jint compatibility" =
+    let raw = "{\"p\":0.6,\"m\":-0.05,\"b\":25.0,\"s\":1e-5,\"i\":42}" in
+    match json_parse raw with
+    | <"ok" | obj> ->
+        jget_num "p" obj == <"some" | "0.6">
+        && jget_num "m" obj == <"some" | "-0.05">
+        && jget_num "b" obj == <"some" | "25.0">
+        && jget_num "s" obj == <"some" | "1e-5">
+        && jget_num "i" obj == <"some" | "42">
+        && jget_int "i" obj == <"some" | 42>
+        && json_encode obj == raw
+        && (match <json_parse "1.", json_parse "1e"> with
+            | << "err" | _>, <"err" | _>> -> true
+            | _ -> false)
+    | _ -> false
+
+-- --- 1. JSON Escaping & Encoding ---
+
+def json_hex_digit n =
+  prim("bytes.slice", "0123456789abcdef", n, 1)
+
+def escape_byte_str b =
+  match b with
+  | 34 -> <"some" | "\\\"">
+  | 92 -> <"some" | "\\\\">
+  | 8  -> <"some" | "\\b">
+  | 12 -> <"some" | "\\f">
+  | 10 -> <"some" | "\\n">
+  | 13 -> <"some" | "\\r">
+  | 9  -> <"some" | "\\t">
+  | _ when b < 32 -> <"some" | "\\u00" ++ json_hex_digit (b / 16) ++ json_hex_digit (b % 16)>
+  | _  -> <"none" |>
+
+export def json_escape s =
+  let n = prim("bytes.len", s) in
+  let rec go st =
+    match st with
+    | <"s" | start, i, acc> ->
+        (match i >= n with
+         | true -> acc ++ prim("bytes.slice", s, start, n - start)
+         | false ->
+             let b = prim("bytes.at", s, i) in
+             (match escape_byte_str b with
+              | <"some" | esc> ->
+                  let chunk = prim("bytes.slice", s, start, i - start) in
+                  go <"s" | i + 1, i + 1, acc ++ chunk ++ esc>
+              | _ -> go <"s" | start, i + 1, acc>))
+    | _ -> ""
+  in
+  go <"s" | 0, 0, "">
+
+export def rec json_encode v =
+  match v with
+  | <"jnull" |>      -> "null"
+  | <"jbool" | true> -> "true"
+  | <"jbool" | false> -> "false"
+  | <"jint" | n>     -> prim("int.to_bytes", n)
+  | <"jnum" | s>     -> s
+  | <"jstr" | s>     -> "\"" ++ json_escape s ++ "\""
+  | <"jarr" | xs>    -> "[" ++ bytes_join "," (list_map json_encode xs) ++ "]"
+  | <"jobj" | kvs>   ->
+      let enc_pair p =
+        match p with
+        | <k, val> -> "\"" ++ json_escape k ++ "\":" ++ json_encode val
+        | _        -> ""
+      in
+      "{" ++ bytes_join "," (list_map enc_pair kvs) ++ "}"
+  | _ -> "null"
+
+-- --- 2. Recursive-Descent PackBytes JSON Parser ---
+
+def is_json_ws b =
+  b == 32 || b == 9 || b == 10 || b == 13
+
+def is_digit b =
+  b >= 48 && b <= 57
+
+def skip_ws s i0 =
+  let n = prim("bytes.len", s) in
+  let rec go i =
+    match i < n && is_json_ws (prim("bytes.at", s, i)) with
+    | true  -> go (i + 1)
+    | false -> i
+  in
+  go i0
+
+def unescape_byte b =
+  match b with
+  | 34  -> <"some" | "\"">
+  | 92  -> <"some" | "\\">
+  | 47  -> <"some" | "/">
+  | 98  -> <"some" | "\x08">
+  | 102 -> <"some" | "\x0c">
+  | 110 -> <"some" | "\n">
+  | 114 -> <"some" | "\r">
+  | 116 -> <"some" | "\t">
+  | _   -> <"none" |>
+
+def json_hex_nibble b =
+  match b with
+  | _ when b >= 48 && b <= 57  -> b - 48
+  | _ when b >= 97 && b <= 102 -> b - 87
+  | _ when b >= 65 && b <= 70  -> b - 55
+  | _                          -> -1
+
+def parse_u4 s idx =
+  let h1 = json_hex_nibble (prim("bytes.at", s, idx)) in
+  let h2 = json_hex_nibble (prim("bytes.at", s, idx + 1)) in
+  let h3 = json_hex_nibble (prim("bytes.at", s, idx + 2)) in
+  let h4 = json_hex_nibble (prim("bytes.at", s, idx + 3)) in
+  match h1 >= 0 && h2 >= 0 && h3 >= 0 && h4 >= 0 with
+  | false -> <"err" | "invalid_unicode_escape">
+  | true -> <"ok" | ((h1 * 16 + h2) * 16 + h3) * 16 + h4>
+
+def json_encode_escape_scalar code next =
+  match utf8_encode code with
+  | <"ok" | bytes> -> <"ok" | bytes, next>
+  | _ -> <"err" | "invalid_unicode_escape">
+
+def json_low_surrogate s i high =
+  match i + 6 <= prim("bytes.len", s)
+        && prim("bytes.at", s, i) == 92 && prim("bytes.at", s, i + 1) == 117 with
+  | false -> <"err" | "invalid_unicode_escape">
+  | true ->
+      let? low = parse_u4 s (i + 2) in
+      match low >= 56320 && low <= 57343 with
+      | true -> json_encode_escape_scalar (65536 + (high - 55296) * 1024 + low - 56320) (i + 6)
+      | false -> <"err" | "invalid_unicode_escape">
+
+def json_decode_unicode_escape s i =
+  let? code = parse_u4 s i in
+  match code >= 55296 && code <= 56319 with
+  | true -> json_low_surrogate s (i + 4) code
+  | false -> json_encode_escape_scalar code (i + 4)
+
+def parse_string s i0 =
+  let n = prim("bytes.len", s) in
+  match i0 < n && prim("bytes.at", s, i0) == 34 with
+  | false -> <"err" | "expected_quote">
+  | true ->
+      let rec go st =
+        match st with
+        | <"s" | pos, acc> ->
+            let rem = prim("bytes.slice", s, pos, n - pos) in
+            let q = prim("bytes.find", rem, "\"") in
+            (match q < 0 with
+             | true -> <"err" | "unterminated_string">
+             | false ->
+                 let bs = prim("bytes.find", rem, "\\") in
+                 (match bs < 0 || q < bs with
+                  | true ->
+                      <"ok" | acc ++ prim("bytes.slice", rem, 0, q), pos + q + 1>
+                  | false ->
+                      let esc_i = pos + bs in
+                      (match esc_i + 1 >= n with
+                       | true -> <"err" | "unterminated_escape">
+                       | false ->
+                           let chunk = prim("bytes.slice", rem, 0, bs) in
+                           let eb = prim("bytes.at", s, esc_i + 1) in
+                           (match eb == 117 with
+                            | true ->
+                                (match esc_i + 5 >= n with
+                                 | true -> <"err" | "unterminated_unicode_escape">
+                                 | false ->
+                                     (match json_decode_unicode_escape s (esc_i + 2) with
+                                      | <"ok" | uch, next> ->
+                                          go <"s" | next, acc ++ chunk ++ uch>
+                                      | err -> err))
+                            | false ->
+                                (match unescape_byte eb with
+                                 | <"some" | ch> ->
+                                     go <"s" | esc_i + 2, acc ++ chunk ++ ch>
+                                 | _ -> <"err" | "invalid_escape">)))))
+        | _ -> <"err" | "bad_string_state">
+      in
+      go <"s" | i0 + 1, "">
+
+def scan_digits s n i0 =
+  let rec go i =
+    match i < n && is_digit (prim("bytes.at", s, i)) with
+    | true  -> go (i + 1)
+    | false -> i
+  in
+  go i0
+
+def scan_frac s n pos =
+  match pos < n && prim("bytes.at", s, pos) == 46 with
+  | false -> <"ok" | pos, false>
+  | true ->
+      let d_end = scan_digits s n (pos + 1) in
+      (match d_end == pos + 1 with
+       | true  -> <"err" | "invalid_number">
+       | false -> <"ok" | d_end, true>)
+
+def scan_exp s n pos =
+  match pos < n && (prim("bytes.at", s, pos) == 101 || prim("bytes.at", s, pos) == 69) with
+  | false -> <"ok" | pos, false>
+  | true ->
+      let p1 = pos + 1 in
+      let p2 =
+        match p1 < n && (prim("bytes.at", s, p1) == 43 || prim("bytes.at", s, p1) == 45) with
+        | true  -> p1 + 1
+        | false -> p1
+      in
+      let d_end = scan_digits s n p2 in
+      (match d_end == p2 with
+       | true  -> <"err" | "invalid_number">
+       | false -> <"ok" | d_end, true>)
+
+def parse_num s i0 =
+  let n = prim("bytes.len", s) in
+  let start_digits =
+    match i0 < n && prim("bytes.at", s, i0) == 45 with
+    | true  -> i0 + 1
+    | false -> i0
+  in
+  let int_end = scan_digits s n start_digits in
+  match int_end == start_digits with
+  | true -> <"err" | "invalid_number">
+  | false ->
+      (match scan_frac s n int_end with
+       | <"err" | e> -> <"err" | e>
+       | <"ok" | frac_end, has_frac> ->
+           (match scan_exp s n frac_end with
+            | <"err" | e> -> <"err" | e>
+            | <"ok" | end_i, has_exp> ->
+                let tok = prim("bytes.slice", s, i0, end_i - i0) in
+                (match has_frac || has_exp with
+                 | true -> <"ok" | <"jnum" | tok>, end_i>
+                 | false ->
+                     (match prim("bytes.to_int", tok) with
+                      | <true, v> -> <"ok" | <"jint" | v>, end_i>
+                      | _         -> <"err" | "number_out_of_range">))))
+
+def parse_lit s i0 lit val =
+  let n = prim("bytes.len", s) in
+  let llen = prim("bytes.len", lit) in
+  match i0 + llen <= n && prim("bytes.eq", prim("bytes.slice", s, i0, llen), lit) with
+  | true  -> <"ok" | val, i0 + llen>
+  | false -> <"err" | "invalid_literal">
+
+def parse_arr_body parse_v s i0 =
+  let n = prim("bytes.len", s) in
+  let i1 = skip_ws s i0 in
+  match i1 < n && prim("bytes.at", s, i1) == 93 with
+  | true  -> <"ok" | <"jarr" | []>, i1 + 1>
+  | false ->
+      let rec go st =
+        match st with
+        | <"a" | i, acc> ->
+            (match parse_v i with
+             | <"ok" | v, j> ->
+                 let k = skip_ws s j in
+                 (match k >= n with
+                  | true -> <"err" | "unterminated_array">
+                  | false ->
+                      let b = prim("bytes.at", s, k) in
+                      (match b == 93 with
+                       | true  -> <"ok" | <"jarr" | list_rev (v :: acc)>, k + 1>
+                       | false ->
+                           (match b == 44 with
+                            | true  -> go <"a" | skip_ws s (k + 1), v :: acc>
+                            | false -> <"err" | "expected_comma_or_rbracket">)))
+             | err -> err)
+        | _ -> <"err" | "bad_array_state">
+      in
+      go <"a" | i1, []>
+
+def parse_obj_body parse_v s i0 =
+  let n = prim("bytes.len", s) in
+  let i1 = skip_ws s i0 in
+  match i1 < n && prim("bytes.at", s, i1) == 125 with
+  | true  -> <"ok" | <"jobj" | []>, i1 + 1>
+  | false ->
+      let rec go st =
+        match st with
+        | <"o" | i, acc> ->
+            (match parse_string s i with
+             | <"ok" | key, j> ->
+                 let c = skip_ws s j in
+                 (match c < n && prim("bytes.at", s, c) == 58 with
+                  | false -> <"err" | "expected_colon">
+                  | true ->
+                      (match parse_v (skip_ws s (c + 1)) with
+                       | <"ok" | val, k> ->
+                           let m = skip_ws s k in
+                           (match m >= n with
+                            | true -> <"err" | "unterminated_object">
+                            | false ->
+                                let b = prim("bytes.at", s, m) in
+                                let acc' = (<key, val>) :: acc in
+                                (match b == 125 with
+                                 | true  -> <"ok" | <"jobj" | list_rev acc'>, m + 1>
+                                 | false ->
+                                     (match b == 44 with
+                                      | true  -> go <"o" | skip_ws s (m + 1), acc'>
+                                      | false -> <"err" | "expected_comma_or_rbrace">)))
+                       | err -> err))
+             | err -> err)
+        | _ -> <"err" | "bad_object_state">
+      in
+      go <"o" | i1, []>
+
+export def json_parse s =
+  let n = prim("bytes.len", s) in
+  let rec parse_v i0 =
+    let i = skip_ws s i0 in
+    match i >= n with
+    | true -> <"err" | "unexpected_eof">
+    | false ->
+        let b = prim("bytes.at", s, i) in
+        (match b with
+         | 34  ->
+             (match parse_string s i with
+              | <"ok" | str_v, j> -> <"ok" | <"jstr" | str_v>, j>
+              | err               -> err)
+         | 91  -> parse_arr_body parse_v s (i + 1)
+         | 123 -> parse_obj_body parse_v s (i + 1)
+         | 116 -> parse_lit s i "true" <"jbool" | true>
+         | 102 -> parse_lit s i "false" <"jbool" | false>
+         | 110 -> parse_lit s i "null" <"jnull" |>
+         | _   -> parse_num s i)
+  in
+  match parse_v 0 with
+  | <"ok" | val, j> ->
+      (match skip_ws s j == n with
+       | true  -> <"ok" | val>
+       | false -> <"err" | "trailing_garbage">)
+  | err -> err
+
+-- --- 3. JSON Accessors ---
+
+export def json_get key obj =
+  match obj with
+  | <"jobj" | kvs> -> kv_get key kvs
+  | _              -> <"none" |>
+
+export def json_as_str opt =
+  match opt with
+  | <"some" | <"jstr" | s>> -> <"some" | s>
+  | <"jstr" | s>            -> <"some" | s>
+  | _                       -> <"none" |>
+
+export def json_as_int opt =
+  match opt with
+  | <"some" | <"jint" | n>> -> <"some" | n>
+  | <"jint" | n>            -> <"some" | n>
+  | _                       -> <"none" |>
+
+export def json_as_num opt =
+  match opt with
+  | <"some" | <"jnum" | s>> -> <"some" | s>
+  | <"jnum" | s>            -> <"some" | s>
+  | <"some" | <"jint" | n>> -> <"some" | prim("int.to_bytes", n)>
+  | <"jint" | n>            -> <"some" | prim("int.to_bytes", n)>
+  | _                       -> <"none" |>
+
+export def json_as_bool opt =
+  match opt with
+  | <"some" | <"jbool" | b>> -> <"some" | b>
+  | <"jbool" | b>            -> <"some" | b>
+  | _                        -> <"none" |>
+
+export def json_as_arr opt =
+  match opt with
+  | <"some" | <"jarr" | xs>> -> <"some" | xs>
+  | <"jarr" | xs>            -> <"some" | xs>
+  | _                        -> <"none" |>
+
+export def json_as_obj opt =
+  match opt with
+  | <"some" | <"jobj" | kvs>> -> <"some" | kvs>
+  | <"jobj" | kvs>            -> <"some" | kvs>
+  | _                         -> <"none" |>
+
+-- --- 4. Ergonomic JSON Constructors & Typed Field Extractors ---
+
+export def jnull = <"jnull" |>
+export def jbool b = <"jbool" | b>
+export def jint n = <"jint" | n>
+export def jnum s = <"jnum" | s>
+export def jstr s = <"jstr" | s>
+export def jarr xs = <"jarr" | xs>
+export def jobj kvs = <"jobj" | kvs>
+
+export def jget_str key obj = json_get key obj |> json_as_str
+export def jget_int key obj = json_get key obj |> json_as_int
+export def jget_num key obj = json_get key obj |> json_as_num
+export def jget_bool key obj = json_get key obj |> json_as_bool
+export def jget_arr key obj = json_get key obj |> json_as_arr
+export def jget_obj key obj = json_get key obj |> json_as_obj

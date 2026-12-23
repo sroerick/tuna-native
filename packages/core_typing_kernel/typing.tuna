@@ -1,0 +1,530 @@
+-- core/typing_kernel: first-class type representations, substitution,
+-- unification, type schemes, environments, and pretty-printing.
+--
+-- This is the implementation kernel for core/typing. Most users should
+-- import "core/typing", which re-exports this API and adds expression
+-- constructors plus Hindley-Milner inference.
+--
+-- Types are ordinary trees:
+--   <"bool" |>  <"nat" |>  <"string" |>  <"tree" |>  <"unit" |>
+--   <"list" | a>  <"fun" | a, b>  <"record" | [<name, ty>; ...]>
+--   <"var" | id>
+--
+-- Unification is a total task-machine loop; it returns <"ok" | subst> or
+-- <"err" | error> and never traps on a type error.
+
+import "core/std" [list_len, list_mem, list_fold, list_map, list_any, list_append, int_to_bytes]
+
+export def ty_bool = <"bool" |>
+export def ty_nat = <"nat" |>
+export def ty_string = <"string" |>
+export def ty_tree = <"tree" |>
+export def ty_unit = <"unit" |>
+
+export def ty_var id = <"var" | id>
+export def ty_list elem = <"list" | elem>
+export def ty_fun dom cod = <"fun" | dom, cod>
+export def ty_record fields = <"record" | fields>
+export def ty_open_record fields tail = <"open_record" | fields, tail>
+
+-- --- Expression constructors ---
+
+
+-- --- Small list/field helpers ---
+
+def typing_union xs ys =
+  list_fold
+    (fn acc x ->
+      match list_mem x acc with
+      | true  -> acc
+      | false -> x :: acc)
+    ys
+    xs
+
+def typing_diff xs ys =
+  list_fold
+    (fn acc x ->
+      match list_mem x ys with
+      | true  -> acc
+      | false -> x :: acc)
+    []
+    xs
+
+def rec typing_join sep xs =
+  match xs with
+  | []      -> ""
+  | [x]     -> x
+  | x :: tl -> x ++ sep ++ typing_join sep tl
+
+export def rec typing_field_lookup name fields =
+  match fields with
+  | [] -> <"none" |>
+  | <n, v> :: rest ->
+      (match n == name with
+       | true  -> <"some" | v>
+       | false -> typing_field_lookup name rest)
+  | _ -> <"none" |>
+
+export def typing_fields_unique fields =
+  let rec go seen fs =
+    match fs with
+    | [] -> true
+    | <name, _> :: rest ->
+        (match list_mem name seen with
+         | true  -> false
+         | false -> go (name :: seen) rest)
+    | _ -> false
+  in
+  go [] fields
+
+-- --- Substitution ---
+
+def rec typing_subst_lookup id subst =
+  match subst with
+  | [] -> <"none" |>
+  | <v, ty> :: rest ->
+      (match v == id with
+       | true  -> <"some" | ty>
+       | false -> typing_subst_lookup id rest)
+  | _ -> <"none" |>
+
+def typing_merge_fields fs more =
+  let rec go xs acc =
+    match xs with
+    | [] -> acc
+    | <k, v> :: rest ->
+        (match typing_field_lookup k acc with
+         | <"some" | _> -> go rest acc
+         | _ -> go rest (<k, v> :: acc))
+    | _ :: rest -> go rest acc
+  in
+  go more fs
+
+export def typing_subst_apply subst ty =
+  let rec go t =
+    match t with
+    | <"var" | id> ->
+        (match typing_subst_lookup id subst with
+         | <"some" | bound> -> go bound
+         | _ -> t)
+    | <"list" | elem> -> <"list" | go elem>
+    | <"fun" | dom, cod> -> <"fun" | go dom, go cod>
+    | <"record" | fields> ->
+        <"record" |
+          list_map
+            (fn field ->
+              match field with
+              | <name, field_ty> -> <name, go field_ty>
+              | _ -> field)
+            fields>
+    | <"open_record" | fields, tail> ->
+        let fs =
+          list_map
+            (fn field ->
+              match field with
+              | <name, field_ty> -> <name, go field_ty>
+              | _ -> field)
+            fields
+        in
+        (match go tail with
+         | <"record" | more> -> <"record" | typing_merge_fields fs more>
+         | <"open_record" | more, tail2> ->
+             <"open_record" | typing_merge_fields fs more, tail2>
+         | tail2 -> <"open_record" | fs, tail2>)
+    | _ -> t
+  in
+  go ty
+
+def typing_occurs id ty =
+  let rec go t =
+    match t with
+    | <"var" | v> -> v == id
+    | <"list" | elem> -> go elem
+    | <"fun" | dom, cod> -> go dom || go cod
+    | <"record" | fields> ->
+        list_any
+          (fn field ->
+            match field with
+            | <_, field_ty> -> go field_ty
+            | _ -> false)
+          fields
+    | <"open_record" | fields, tail> ->
+        go tail
+        || list_any
+             (fn field ->
+               match field with
+               | <_, field_ty> -> go field_ty
+               | _ -> false)
+             fields
+    | _ -> false
+  in
+  go ty
+
+def typing_bind id ty subst =
+  match typing_occurs id ty with
+  | true  -> <"err" | <"occurs_check" | id, ty>>
+  | false -> <"ok" | <id, ty> :: subst>
+
+def typing_bytes_cmp a b =
+  let la = prim("bytes.len", a) in
+  let lb = prim("bytes.len", b) in
+  let rec go i =
+    match i >= la || i >= lb with
+    | true  -> la - lb
+    | false ->
+        let ca = prim("bytes.at", a, i) in
+        let cb = prim("bytes.at", b, i) in
+        (match ca == cb with
+         | true  -> go (i + 1)
+         | false -> ca - cb)
+  in
+  go 0
+
+def typing_sort_fields fields =
+  let rec insert field sorted =
+    match sorted with
+    | [] -> [field]
+    | <name, ty> :: rest ->
+        (match field with
+         | <field_name, _> ->
+             (match typing_bytes_cmp field_name name <= 0 with
+              | true  -> field :: sorted
+              | false -> <name, ty> :: insert field rest)
+         | _ -> sorted)
+    | _ -> [field]
+  in
+  let rec go fs =
+    match fs with
+    | [] -> []
+    | field :: rest -> insert field (go rest)
+    | _ -> []
+  in
+  go fields
+
+def rec typing_field_pairs f1 f2 =
+  match <f1, f2> with
+  | <[], []> -> <"ok" | []>
+  | <<name1, ty1> :: rest1, <name2, ty2> :: rest2> ->
+      (match name1 == name2 with
+       | true ->
+           (match typing_field_pairs rest1 rest2 with
+            | <"ok" | pairs> -> <"ok" | <ty1, ty2> :: pairs>
+            | err -> err)
+       | false -> <"err" | <"type_mismatch" | <"record" | f1>, <"record" | f2>>>)
+  | _ -> <"err" | <"type_mismatch" | <"record" | f1>, <"record" | f2>>>
+
+def typing_fields_without fields other =
+  let rec go fs =
+    match fs with
+    | [] -> []
+    | <k, v> :: rest ->
+        (match typing_field_lookup k other with
+         | <"some" | _> -> go rest
+         | _ -> <k, v> :: go rest)
+    | _ :: rest -> go rest
+  in
+  go fields
+
+def typing_open_closed_pairs open_f closed_f =
+  let rec go fs =
+    match fs with
+    | [] -> <"ok" | []>
+    | <k, t1> :: rest ->
+        (match typing_field_lookup k closed_f with
+         | <"some" | t2> ->
+             (match go rest with
+              | <"ok" | pairs> -> <"ok" | <t1, t2> :: pairs>
+              | err -> err)
+         | _ -> <"err" | <"missing_field" | k>>)
+    | _ -> <"err" | <"type_mismatch" | <"record" | open_f>, <"record" | closed_f>>>
+  in
+  go open_f
+
+def typing_shared_field_pairs f1 f2 =
+  let rec go fs =
+    match fs with
+    | [] -> []
+    | <k, t1> :: rest ->
+        (match typing_field_lookup k f2 with
+         | <"some" | t2> -> <t1, t2> :: go rest
+         | _ -> go rest)
+    | _ :: rest -> go rest
+  in
+  go f1
+
+def typing_unify_open_closed open_f tail closed_f rest subst next_id =
+  match typing_open_closed_pairs open_f closed_f with
+  | <"ok" | pairs> ->
+      let extra = typing_fields_without closed_f open_f in
+      <"next" | list_append pairs (<tail, <"record" | extra>> :: rest), subst, next_id>
+  | <"err" | err> -> <"done" | <"err" | err>>
+
+def typing_unify_open_open f1 tail1 f2 tail2 rest subst next_id =
+  let shared = typing_shared_field_pairs f1 f2 in
+  let only1 = typing_fields_without f1 f2 in
+  let only2 = typing_fields_without f2 f1 in
+  match <only1, only2> with
+  | <[], []> ->
+      <"next" | list_append shared (<tail1, tail2> :: rest), subst, next_id>
+  | <[], _> ->
+      <"next" |
+        list_append shared (<tail1, <"open_record" | only2, tail2>> :: rest),
+        subst, next_id>
+  | <_, []> ->
+      <"next" |
+        list_append shared (<tail2, <"open_record" | only1, tail1>> :: rest),
+        subst, next_id>
+  | _ ->
+      let fresh = ty_var next_id in
+      let t1 = <tail1, <"open_record" | only2, fresh>> in
+      let t2 = <tail2, <"open_record" | only1, fresh>> in
+      <"next" | list_append shared (t1 :: t2 :: rest), subst, next_id + 1>
+
+def typing_unify_step tasks subst next_id =
+  match tasks with
+  | [] -> <"done" | <"ok" | subst, next_id>>
+  | <a, b> :: rest ->
+      let aa = typing_subst_apply subst a in
+      let bb = typing_subst_apply subst b in
+      (match <aa, bb> with
+       | <x, y> when x == y -> <"next" | rest, subst, next_id>
+       | < <"var" | id>, t> ->
+           (match typing_bind id t subst with
+            | <"ok" | s2> -> <"next" | rest, s2, next_id>
+            | <"err" | err> -> <"done" | <"err" | err>>)
+       | <t, <"var" | id>> ->
+           (match typing_bind id t subst with
+            | <"ok" | s2> -> <"next" | rest, s2, next_id>
+            | <"err" | err> -> <"done" | <"err" | err>>)
+       | < <"list" | x>, <"list" | y>> ->
+           <"next" | <x, y> :: rest, subst, next_id>
+       | < <"fun" | d1, c1>, <"fun" | d2, c2>> ->
+           <"next" | <d1, d2> :: <c1, c2> :: rest, subst, next_id>
+       | < <"record" | f1>, <"record" | f2>> ->
+           (match list_len f1 == list_len f2 && typing_fields_unique f1 && typing_fields_unique f2 with
+            | false -> <"done" | <"err" | <"type_mismatch" | aa, bb>>>
+            | true ->
+                (match typing_field_pairs (typing_sort_fields f1) (typing_sort_fields f2) with
+                 | <"ok" | pairs> -> <"next" | list_append pairs rest, subst, next_id>
+                 | <"err" | err> -> <"done" | <"err" | err>>))
+       | < <"open_record" | f1, tail1>, <"record" | f2>> ->
+           typing_unify_open_closed f1 tail1 f2 rest subst next_id
+       | < <"record" | f2>, <"open_record" | f1, tail1>> ->
+           typing_unify_open_closed f1 tail1 f2 rest subst next_id
+       | < <"open_record" | f1, tail1>, <"open_record" | f2, tail2>> ->
+           typing_unify_open_open f1 tail1 f2 tail2 rest subst next_id
+       | _ -> <"done" | <"err" | <"type_mismatch" | aa, bb>>>)
+  | _ -> <"done" | <"err" | <"invalid_unify_task" |>>>
+
+def rec typing_unify_tasks tasks subst next_id =
+  match typing_unify_step tasks subst next_id with
+  | <"next" | tasks2, subst2, n2> -> typing_unify_tasks tasks2 subst2 n2
+  | <"done" | result> -> result
+  | _ -> <"err" | <"invalid_unify_state" |>>
+
+export def typing_unify_with_id a b subst next_id =
+  typing_unify_tasks [<a, b>] subst next_id
+
+export def typing_unify a b subst =
+  match typing_unify_tasks [<a, b>] subst 1000000 with
+  | <"ok" | s2, _> -> <"ok" | s2>
+  | err -> err
+
+-- --- Free variables, schemes, and environments ---
+
+export def typing_free_vars ty =
+  let rec go t =
+    match t with
+    | <"var" | id> -> [id]
+    | <"list" | elem> -> go elem
+    | <"fun" | dom, cod> -> typing_union (go dom) (go cod)
+    | <"record" | fields> ->
+        list_fold
+          (fn acc field ->
+            match field with
+            | <_, field_ty> -> typing_union acc (go field_ty)
+            | _ -> acc)
+          []
+          fields
+    | <"open_record" | fields, tail> ->
+        list_fold
+          (fn acc field ->
+            match field with
+            | <_, field_ty> -> typing_union acc (go field_ty)
+            | _ -> acc)
+          (go tail)
+          fields
+    | _ -> []
+  in
+  go ty
+
+def typing_scheme_free_vars subst scheme =
+  match scheme with
+  | <"scheme" | vars, ty> ->
+      typing_diff (typing_free_vars (typing_subst_apply subst ty)) vars
+  | _ -> []
+
+def typing_env_free_vars subst env =
+  let rec go acc entries =
+    match entries with
+    | [] -> acc
+    | <"__top_barrier__", _> :: _ -> acc
+    | <_, scheme> :: rest -> go (typing_union acc (typing_scheme_free_vars subst scheme)) rest
+    | _ :: rest -> go acc rest
+  in
+  go [] env
+
+export def typing_generalize env subst ty =
+  let t = typing_subst_apply subst ty in
+  let env_vars = typing_env_free_vars subst env in
+  let vars = typing_diff (typing_free_vars t) env_vars in
+  <"scheme" | vars, t>
+
+export def typing_instantiate scheme next_id =
+  match scheme with
+  | <"scheme" | vars, ty> ->
+      let rec bind_vars vs n subst =
+        match vs with
+        | [] -> <subst, n>
+        | v :: rest -> bind_vars rest (n + 1) (<v, <"var" | n>> :: subst)
+      in
+      (match bind_vars vars next_id [] with
+       | <subst, n2> -> <typing_subst_apply subst ty, n2>
+       | _ -> <[], next_id>)
+  | _ -> <scheme, next_id>
+
+export def typing_env_empty = []
+
+export def typing_env_extend name scheme env =
+  <name, scheme> :: env
+
+export def rec typing_env_lookup name env =
+  match env with
+  | [] -> <"none" |>
+  | <n, scheme> :: rest ->
+      (match n == name with
+       | true  -> <"some" | scheme>
+       | false -> typing_env_lookup name rest)
+  | _ -> <"none" |>
+
+-- --- Inference ---
+
+
+-- --- Type equality and printing ---
+
+export def typing_type_eq a b = a == b
+
+def typing_var_name id =
+  let alphabet = "abcdefghijklmnopqrstuvwxyz" in
+  let letter = prim("bytes.slice", alphabet, id % 26, 1) in
+  match id < 26 with
+  | true  -> "'" ++ letter
+  | false -> "'" ++ letter ++ int_to_bytes (id / 26)
+
+export def typing_pretty_type ty =
+  let rec go t =
+    match t with
+    | <"bool" |> -> "Bool"
+    | <"nat" |> -> "Nat"
+    | <"string" |> -> "String"
+    | <"tree" |> -> "Tree"
+    | <"unit" |> -> "Unit"
+    | <"var" | id> -> typing_var_name id
+    | <"list" | elem> -> "List(" ++ go elem ++ ")"
+    | <"fun" | dom, cod> ->
+        let dom_text =
+          match dom with
+          | <"fun" | _, _> -> "(" ++ go dom ++ ")"
+          | _ -> go dom
+        in
+        dom_text ++ " -> " ++ go cod
+    | <"record" | fields> ->
+        let field_text =
+          list_map
+            (fn field ->
+              match field with
+              | <name, field_ty> -> name ++ ": " ++ go field_ty
+              | _ -> "?")
+            fields
+        in
+        "{ " ++ typing_join "; " field_text ++ " }"
+    | <"open_record" | fields, _> ->
+        let field_text =
+          list_map
+            (fn field ->
+              match field with
+              | <name, field_ty> -> name ++ ": " ++ go field_ty
+              | _ -> "?")
+            (typing_sort_fields fields)
+        in
+        (match field_text with
+         | [] -> "{ .. }"
+         | _ -> "{ " ++ typing_join "; " field_text ++ "; .. }")
+    | _ -> "<invalid-type>"
+  in
+  go ty
+
+export def typing_pretty_error err =
+  match err with
+  | <"type_mismatch" | expected, actual> ->
+      "type mismatch: expected " ++ typing_pretty_type expected
+      ++ ", got " ++ typing_pretty_type actual
+  | <"unbound_variable" | name> -> "unbound variable: " ++ name
+  | <"occurs_check" | id, ty> ->
+      "infinite type: " ++ typing_var_name id ++ " occurs in " ++ typing_pretty_type ty
+  | <"missing_field" | name> -> "record has no field: " ++ name
+  | <"not_a_record" | ty, name> ->
+      "cannot access field '" ++ name ++ "' on " ++ typing_pretty_type ty
+  | <"unknown_operator" | op> -> "unknown operator: " ++ op
+  | <"duplicate_record_field" |> -> "duplicate record field"
+  | _ -> "type error"
+
+-- --- Acceptance tests ---
+
+
+spec typing_unify
+  "Substitution and unification are first-class and enforce the occurs check."
+  status implemented
+  caps []
+  accept "unifies variables and applies the substitution" =
+    match typing_unify (ty_var 0) ty_nat [] with
+    | <"ok" | subst> -> typing_subst_apply subst (ty_var 0) == ty_nat
+    | _ -> false
+  accept "unifies function types structurally" =
+    match typing_unify
+            (ty_fun (ty_var 0) (ty_var 1))
+            (ty_fun ty_nat ty_string)
+            [] with
+    | <"ok" | subst> ->
+        typing_subst_apply subst (ty_var 0) == ty_nat
+        && typing_subst_apply subst (ty_var 1) == ty_string
+    | _ -> false
+  accept "rejects infinite types" =
+    match typing_unify (ty_var 0) (ty_list (ty_var 0)) [] with
+    | <"err" | <"occurs_check" | 0, _>> -> true
+    | _ -> false
+  accept "record unification ignores field order" =
+    let r1 = ty_record [ <"a", ty_nat>; <"b", ty_string> ] in
+    let r2 = ty_record [ <"b", ty_string>; <"a", ty_nat> ] in
+    match typing_unify r1 r2 [] with
+    | <"ok" | _> -> true
+    | _ -> false
+  accept "open record unifies with wider closed record and rejects scalars" =
+    let open_r = ty_open_record [ <"port", ty_nat> ] (ty_var 0) in
+    let wide_r = ty_record [ <"host", ty_string>; <"port", ty_nat> ] in
+    (match typing_unify open_r wide_r [] with | <"ok" | _> -> true | _ -> false)
+    && (match typing_unify open_r ty_nat [] with | <"err" | _> -> true | _ -> false)
+
+spec typing_pretty_type
+  "Types print in a stable, human-readable form."
+  status implemented
+  caps []
+  accept "prints primitives, lists, and functions" =
+    typing_pretty_type (ty_fun ty_nat (ty_list ty_string))
+    == "Nat -> List(String)"
+  accept "prints records and parenthesizes nested function domains" =
+    typing_pretty_type
+      (ty_fun
+        (ty_fun ty_nat ty_nat)
+        (ty_record [ <"name", ty_string>; <"ok", ty_bool> ]))
+    == "(Nat -> Nat) -> { name: String; ok: Bool }"

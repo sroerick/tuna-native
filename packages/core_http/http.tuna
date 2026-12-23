@@ -1,0 +1,510 @@
+-- core/http: Go-net/http-style, BEAM-ready HTTP/1.1 protocol library over PackBytes.
+-- Imports core/std + core/json; zero OCaml HTTP/JSON/routing rim and zero app-specific policy.
+--
+-- Architecture:
+--   - Pure protocol & framing (caps []): parse_request, frame_request (Content-Length),
+--     header_get, parse_query, bearer_token, format_response/json_response/html_response/redirect_response.
+--   - Composable routing & middleware (caps []): mux (exact + prefix + "*" wildcard),
+--     with_auth (generic bearer-auth middleware over handler : req -> resp).
+--   - Actor-per-connection transport (caps [tcp]): serve_conn handler client_fd
+--     (multi-packet Content-Length read loop -> handler req -> tcp.write -> tcp.close).
+
+import "core/std" [kv_get, bytes_split_first, bytes_split, bytes_trim, bytes_starts_with, bytes_slice_from, bytes_contains, bytes_to_int]
+import "core/json" [json_encode, json_parse]
+
+spec handle_raw
+  "Pure HTTP/1.1 parser, Content-Length framer, Go-style mux, and auth middleware (caps [])."
+  status implemented
+  caps []
+  accept "GET /health returns 200 OK JSON" =
+    let r = handle_raw "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n" in
+    bytes_contains r "200 OK" && bytes_contains r "\"engine\":\"tcvm\""
+  accept "POST /hash returns SHA-256 of body" =
+    let r = handle_raw "POST /hash HTTP/1.1\r\nHost: localhost\r\n\r\nabc" in
+    bytes_contains r "ba7816bf8f01cfea"
+  accept "unknown route returns 404 Not Found" =
+    let r = handle_raw "GET /missing HTTP/1.1\r\n\r\n" in
+    bytes_contains r "404 Not Found"
+  accept "frame_request detects partial headers, partial Content-Length body, and complete request" =
+    let p_hdr = frame_request "POST /echo HTTP/1.1\r\nContent-Length: 5" in
+    let p_body = frame_request "POST /echo HTTP/1.1\r\nContent-Length: 5\r\n\r\nhi" in
+    let p_done = frame_request "POST /echo HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello" in
+    p_hdr == <"more" | 0>
+    && p_body == <"more" | 3>
+    && (match p_done with
+        | <"done" | <"req" | "POST", "/echo", _, _, "hello">> -> true
+        | _ -> false)
+  accept "mux routes exact, prefix, and wildcard handlers + parses headers/query/bearer" =
+    let routes = [
+      <"route"  | "GET", "/ping", fn _ -> format_response "200" "OK" "text/plain" "pong">;
+      <"prefix" | "GET", "/static/", fn r ->
+        match r with
+        | <"req" | _, path, _, _, _> -> format_response "200" "OK" "text/plain" path
+        | _ -> format_response "500" "Err" "text/plain" "bad">
+    ] in
+    let raw = "GET /static/a.js?v=2 HTTP/1.1\r\nHost: ex.com\r\nAuthorization: Bearer tok_9\r\n\r\n" in
+    let req = parse_request raw in
+    let r1 = mux routes (parse_request "GET /ping HTTP/1.1\r\n\r\n") in
+    let r2 = mux routes req in
+    bytes_contains r1 "pong"
+    && bytes_contains r2 "/static/a.js"
+    && header_get "host" req == <"some" | "ex.com">
+    && bearer_token req == <"some" | "tok_9">
+  accept "with_auth middleware enforces pluggable public and token policy" =
+    let h =
+      with_auth
+        (fn p -> p == "/pub")
+        (fn tok -> tok == "secret")
+        (fn _ -> json_response "401" "Unauthorized" (<"jobj" | [ <"error", <"jstr" | "denied">> ]>))
+        (fn _ -> format_response "200" "OK" "text/plain" "ok")
+    in
+    let r_pub  = h (parse_request "GET /pub HTTP/1.1\r\n\r\n") in
+    let r_deny = h (parse_request "GET /priv HTTP/1.1\r\n\r\n") in
+    let r_ok   = h (parse_request "GET /priv HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n") in
+    bytes_contains r_pub "200 OK"
+    && bytes_contains r_deny "401 Unauthorized"
+    && bytes_contains r_ok "200 OK"
+  accept "url_decode, form parsing, cookies, custom headers, req accessors, and :param routes" =
+    let routes = [
+      <"pattern" | "GET", "/api/notes/:slug/rev/:id", fn r ps ->
+        let slug = match param_get "slug" ps with | <"some" | s> -> s | _ -> "" in
+        let rid  = match param_get "id" ps with | <"some" | s> -> s | _ -> "" in
+        format_response_headers "200" "OK" "text/plain"
+          [ <"Set-Cookie", "sid=abc; HttpOnly">; <"X-Rev", rid> ]
+          (slug ++ ":" ++ rid)>
+    ] in
+    let raw = "GET /api/notes/hello%20world/rev/42?q=a+b%2Fc HTTP/1.1\r\nCookie: sid=xyz; theme=dark\r\n\r\n" in
+    let req = parse_request raw in
+    let resp = mux routes req in
+    let form = parse_form "name=Ada+Lovelace&role=chief%2Fops" in
+    url_decode "a+b%20c%2Fd" == "a b c/d"
+    && req_method req == "GET"
+    && req_path req == "/api/notes/hello%20world/rev/42"
+    && req_query_param "q" req == <"some" | "a b/c">
+    && cookie_get "sid" req == <"some" | "xyz">
+    && cookie_get "theme" req == <"some" | "dark">
+    && kv_get "name" form == <"some" | "Ada Lovelace">
+    && kv_get "role" form == <"some" | "chief/ops">
+    && bytes_contains resp "Set-Cookie: sid=abc; HttpOnly\r\n"
+    && bytes_contains resp "X-Rev: 42\r\n"
+    && bytes_contains resp "hello world:42"
+
+spec serve_conn
+  "Actor-per-connection HTTP/1.1 framing loop: tcp.read -> frame_request -> handler -> tcp.write -> tcp.close."
+  status implemented
+  caps [tcp]
+
+spec handle_conn
+  "Default TCP connection handler backed by serve_conn + default built-in routes (tcp-only capability)."
+  status implemented
+  caps [tcp]
+
+-- --- 1. ASCII Lowercase (for HTTP header normalization) ---
+
+def lower_byte_str b =
+  match b with
+  | 65 -> <"some" | "a"> | 66 -> <"some" | "b"> | 67 -> <"some" | "c">
+  | 68 -> <"some" | "d"> | 69 -> <"some" | "e"> | 70 -> <"some" | "f">
+  | 71 -> <"some" | "g"> | 72 -> <"some" | "h"> | 73 -> <"some" | "i">
+  | 74 -> <"some" | "j"> | 75 -> <"some" | "k"> | 76 -> <"some" | "l">
+  | 77 -> <"some" | "m"> | 78 -> <"some" | "n"> | 79 -> <"some" | "o">
+  | 80 -> <"some" | "p"> | 81 -> <"some" | "q"> | 82 -> <"some" | "r">
+  | 83 -> <"some" | "s"> | 84 -> <"some" | "t"> | 85 -> <"some" | "u">
+  | 86 -> <"some" | "v"> | 87 -> <"some" | "w"> | 88 -> <"some" | "x">
+  | 89 -> <"some" | "y"> | 90 -> <"some" | "z">
+  | _  -> <"none" |>
+
+def ascii_lower s =
+  let n = prim("bytes.len", s) in
+  let rec go st =
+    match st with
+    | <"s" | start, i, acc> ->
+        (match i >= n with
+         | true -> acc ++ prim("bytes.slice", s, start, n - start)
+         | false ->
+             (match lower_byte_str (prim("bytes.at", s, i)) with
+              | <"some" | ch> ->
+                  let chunk = prim("bytes.slice", s, start, i - start) in
+                  go <"s" | i + 1, i + 1, acc ++ chunk ++ ch>
+              | _ -> go <"s" | start, i + 1, acc>))
+    | _ -> ""
+  in
+  go <"s" | 0, 0, "">
+
+-- --- 2. URL Percent-Decoding, Request, Query, Cookies & Framing ---
+
+def hex_nibble b =
+  match b with
+  | _ when b >= 48 && b <= 57  -> b - 48
+  | _ when b >= 97 && b <= 102 -> b - 87
+  | _ when b >= 65 && b <= 70  -> b - 55
+  | _                          -> -1
+
+def ascii_byte_str code =
+  let table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~" in
+  match code with
+  | 9  -> <"some" | "\t">
+  | 10 -> <"some" | "\n">
+  | 13 -> <"some" | "\r">
+  | _ when code >= 32 && code <= 126 ->
+      <"some" | prim("bytes.slice", table, code - 32, 1)>
+  | _ -> <"none" |>
+
+export def url_decode s =
+  let n = prim("bytes.len", s) in
+  let rec go st =
+    match st with
+    | <"u" | start, i, acc> ->
+        (match i >= n with
+         | true -> acc ++ prim("bytes.slice", s, start, n - start)
+         | false ->
+             let b = prim("bytes.at", s, i) in
+             (match b with
+              | 43 ->
+                  let chunk = prim("bytes.slice", s, start, i - start) in
+                  go <"u" | i + 1, i + 1, acc ++ chunk ++ " ">
+              | 37 when i + 2 < n ->
+                  let hi = hex_nibble (prim("bytes.at", s, i + 1)) in
+                  let lo = hex_nibble (prim("bytes.at", s, i + 2)) in
+                  (match hi >= 0 && lo >= 0 with
+                   | true ->
+                       (match ascii_byte_str (hi * 16 + lo) with
+                        | <"some" | ch> ->
+                            let chunk = prim("bytes.slice", s, start, i - start) in
+                            go <"u" | i + 3, i + 3, acc ++ chunk ++ ch>
+                        | _ -> go <"u" | start, i + 1, acc>)
+                   | false -> go <"u" | start, i + 1, acc>)
+              | _ -> go <"u" | start, i + 1, acc>))
+    | _ -> ""
+  in
+  go <"u" | 0, 0, "">
+
+export def parse_query qs =
+  match qs with
+  | "" -> []
+  | _ ->
+      let rec go xs =
+        match xs with
+        | [] -> []
+        | part :: rest ->
+            (match bytes_split_first "=" part with
+             | <"some" | k, v> -> (<url_decode k, url_decode v>) :: go rest
+             | _               -> (<url_decode part, "">) :: go rest)
+      in
+      go (bytes_split "&" qs)
+
+export def parse_form body = parse_query body
+
+def parse_headers lines =
+  let rec go xs =
+    match xs with
+    | [] -> []
+    | ln :: rest ->
+        (match bytes_split_first ":" ln with
+         | <"some" | k, v> -> (<ascii_lower (bytes_trim k), bytes_trim v>) :: go rest
+         | _               -> go rest)
+  in
+  go lines
+
+def parse_request_line line =
+  match bytes_split_first " " line with
+  | <"some" | meth, rest> ->
+      let target =
+        match bytes_split_first " " rest with
+        | <"some" | t, _> -> t
+        | _               -> rest
+      in
+      (match bytes_split_first "?" target with
+       | <"some" | path, qs> -> <"line" | meth, path, parse_query qs>
+       | _                   -> <"line" | meth, target, []>)
+  | _ -> <"line" | "BAD", "/", []>
+
+export def parse_request raw =
+  match bytes_split_first "\r\n\r\n" raw with
+  | <"some" | head, body> ->
+      let lines = bytes_split "\r\n" head in
+      let first_line = match lines with | h :: _ -> h | [] -> head in
+      let hdr_lines = match lines with | _ :: t -> t | [] -> [] in
+      let hdrs = parse_headers hdr_lines in
+      (match parse_request_line first_line with
+       | <"line" | meth, path, q> -> <"req" | meth, path, q, hdrs, body>
+       | _                        -> <"req" | "BAD", "/", [], hdrs, body>)
+  | _ -> <"req" | "BAD", "/", [], [], "">
+
+export def header_get name req =
+  match req with
+  | <"req" | _, _, _, hdrs, _> -> kv_get (ascii_lower name) hdrs
+  | _                          -> <"none" |>
+
+export def req_method req =
+  match req with | <"req" | m, _, _, _, _> -> m | _ -> "BAD"
+
+export def req_path req =
+  match req with | <"req" | _, p, _, _, _> -> p | _ -> "/"
+
+export def req_query req =
+  match req with | <"req" | _, _, q, _, _> -> q | _ -> []
+
+export def req_query_param name req = kv_get name (req_query req)
+
+export def req_headers req =
+  match req with | <"req" | _, _, _, h, _> -> h | _ -> []
+
+export def req_body req =
+  match req with | <"req" | _, _, _, _, b> -> b | _ -> ""
+
+export def req_json req = json_parse (req_body req)
+
+export def parse_cookies req =
+  match header_get "cookie" req with
+  | <"some" | raw> ->
+      let rec go xs =
+        match xs with
+        | [] -> []
+        | part :: rest ->
+            (match bytes_split_first "=" (bytes_trim part) with
+             | <"some" | k, v> -> (<bytes_trim k, bytes_trim v>) :: go rest
+             | _               -> go rest)
+      in
+      go (bytes_split ";" raw)
+  | _ -> []
+
+export def cookie_get name req = kv_get name (parse_cookies req)
+
+export def bearer_token req =
+  match header_get "authorization" req with
+  | <"some" | v> ->
+      (match bytes_starts_with "Bearer " v with
+       | true  -> <"some" | bytes_trim (bytes_slice_from v 7)>
+       | false -> <"none" |>)
+  | _ -> <"none" |>
+
+export def frame_request raw =
+  match bytes_split_first "\r\n\r\n" raw with
+  | <"none" |> -> <"more" | 0>
+  | <"some" | _, body> ->
+      let req = parse_request raw in
+      (match header_get "content-length" req with
+       | <"none" |> -> <"done" | req>
+       | <"some" | cl_s> ->
+           (match bytes_to_int cl_s with
+            | <"some" | want> when want >= 0 ->
+                let got = prim("bytes.len", body) in
+                (match got < want with
+                 | true  -> <"more" | want - got>
+                 | false ->
+                     (match got == want with
+                      | true -> <"done" | req>
+                      | false ->
+                          (match req with
+                           | <"req" | m, p, q, h, b> ->
+                               <"done" | <"req" | m, p, q, h, prim("bytes.slice", b, 0, want)>>
+                           | _ -> <"done" | req>)))
+            | _ -> <"err" | "invalid_content_length">))
+  | _ -> <"more" | 0>
+
+-- --- 3. Response Builders ---
+
+def format_extra_headers hdrs =
+  let rec go xs =
+    match xs with
+    | [] -> ""
+    | <k, v> :: rest -> k ++ ": " ++ v ++ "\r\n" ++ go rest
+    | _ :: rest -> go rest
+  in
+  go hdrs
+
+export def format_response_headers status reason ctype extra_hdrs body =
+  let clen = prim("int.to_bytes", prim("bytes.len", body)) in
+  "HTTP/1.1 " ++ status ++ " " ++ reason ++ "\r\n"
+  ++ "Content-Type: " ++ ctype ++ "\r\n"
+  ++ "Content-Length: " ++ clen ++ "\r\n"
+  ++ format_extra_headers extra_hdrs
+  ++ "Connection: close\r\n\r\n"
+  ++ body
+
+export def format_response status reason ctype body =
+  format_response_headers status reason ctype [] body
+
+export def json_response_headers status reason extra_hdrs jval =
+  format_response_headers status reason "application/json" extra_hdrs (json_encode jval)
+
+export def json_response status reason jval =
+  format_response status reason "application/json" (json_encode jval)
+
+export def html_response_headers status reason extra_hdrs html =
+  format_response_headers status reason "text/html; charset=utf-8" extra_hdrs html
+
+export def html_response status reason html =
+  format_response status reason "text/html; charset=utf-8" html
+
+export def redirect_response_headers location extra_hdrs =
+  "HTTP/1.1 302 Found\r\n"
+  ++ "Location: " ++ location ++ "\r\n"
+  ++ format_extra_headers extra_hdrs
+  ++ "Content-Length: 0\r\n"
+  ++ "Connection: close\r\n\r\n"
+
+export def redirect_response location =
+  redirect_response_headers location []
+
+-- --- 4. Go-Style ServeMux & Generic Middleware ---
+
+def method_matches pat meth =
+  pat == "*" || pat == meth
+
+export def param_get name params = kv_get name params
+
+export def match_pattern pat path =
+  let rec go ps xs acc =
+    match <ps, xs> with
+    | <[], []> -> <"some" | acc>
+    | <p :: pr, x :: xr> ->
+        (match bytes_starts_with ":" p && prim("bytes.len", p) > 1 with
+         | true ->
+             let key = bytes_slice_from p 1 in
+             go pr xr ((<key, url_decode x>) :: acc)
+         | false ->
+             (match p == x with
+              | true  -> go pr xr acc
+              | false -> <"none" |>))
+    | _ -> <"none" |>
+  in
+  go (bytes_split "/" pat) (bytes_split "/" path) []
+
+export def mux routes req =
+  match req with
+  | <"req" | meth, path, _, _, _> ->
+      let rec go rs =
+        match rs with
+        | [] ->
+            json_response "404" "Not Found" (<"jobj" | [ <"error", <"jstr" | "not_found">> ]>)
+        | <"route" | m, p, h> :: rest ->
+            (match method_matches m meth && p == path with
+             | true  -> h req
+             | false -> go rest)
+        | <"prefix" | m, pfx, h> :: rest ->
+            (match method_matches m meth && bytes_starts_with pfx path with
+             | true  -> h req
+             | false -> go rest)
+        | <"pattern" | m, pat, h> :: rest ->
+            (match method_matches m meth with
+             | false -> go rest
+             | true ->
+                 (match match_pattern pat path with
+                  | <"some" | params> -> h req params
+                  | _ -> go rest))
+        | _ :: rest -> go rest
+      in
+      go routes
+  | _ ->
+      json_response "400" "Bad Request" (<"jobj" | [ <"error", <"jstr" | "bad_request">> ]>)
+
+export def with_auth is_public verify_token on_denied handler =
+  fn req ->
+    match req with
+    | <"req" | _, path, _, _, _> ->
+        (match is_public path with
+         | true -> handler req
+         | false ->
+             (match bearer_token req with
+              | <"some" | tok> ->
+                  (match verify_token tok with
+                   | true  -> handler req
+                   | false -> on_denied req)
+              | _ -> on_denied req))
+    | _ -> on_denied req
+
+-- --- 5. Default Built-In Handler & Actor-Per-Connection Server ---
+
+def default_routes =
+  [
+    <"route" | "GET", "/health", fn _ ->
+      json_response "200" "OK"
+        (<"jobj" | [ <"status", <"jstr" | "ok">>; <"engine", <"jstr" | "tcvm">> ]>)>;
+    <"route" | "POST", "/echo", fn r ->
+      match r with
+      | <"req" | _, _, _, _, body> -> format_response "200" "OK" "application/json" body
+      | _ -> format_response "400" "Bad Request" "application/json" "{\"error\":\"bad\"}">;
+    <"route" | "POST", "/hash", fn r ->
+      match r with
+      | <"req" | _, _, _, _, body> ->
+          let h = prim("bytes.sha256", body) in
+          json_response "200" "OK" (<"jobj" | [ <"sha256", <"jstr" | h>> ]>)
+      | _ -> format_response "400" "Bad Request" "application/json" "{\"error\":\"bad\"}">
+  ]
+
+export def handle_raw raw =
+  raw |> parse_request |> mux default_routes
+
+def rec read_body_chunks client_fd want acc rounds =
+  match rounds <= 0 || prim("bytes.len", acc) >= want with
+  | true  -> acc
+  | false ->
+      let rem = want - prim("bytes.len", acc) in
+      let ask = match rem < 8192 with | true -> rem | false -> 8192 in
+      let chunk = prim("tcp.read", client_fd, ask) in
+      (match prim("bytes.len", chunk) == 0 with
+       | true  -> acc
+       | false -> read_body_chunks client_fd want (acc ++ chunk) (rounds - 1))
+
+def read_framed_req client_fd =
+  let rec go_hdr rounds acc =
+    match rounds <= 0 || prim("bytes.len", acc) >= 65536 with
+    | true -> <"done" | parse_request acc>
+    | false ->
+        let chunk = prim("tcp.read", client_fd, 8192) in
+        (match prim("bytes.len", chunk) == 0 with
+         | true -> <"done" | parse_request acc>
+         | false ->
+             let next = acc ++ chunk in
+             (match bytes_split_first "\r\n\r\n" next with
+              | <"none" |> -> go_hdr (rounds - 1) next
+              | <"some" | _, body0> ->
+                  let req0 = parse_request next in
+                  (match header_get "content-length" req0 with
+                   | <"none" |> -> <"done" | req0>
+                   | <"some" | cl_s> ->
+                       (match bytes_to_int cl_s with
+                        | <"some" | want> when want >= 0 ->
+                            let full_body = read_body_chunks client_fd want body0 256 in
+                            let body =
+                              match prim("bytes.len", full_body) > want with
+                              | true  -> prim("bytes.slice", full_body, 0, want)
+                              | false -> full_body
+                            in
+                            (match req0 with
+                             | <"req" | m, p, q, h, _> -> <"done" | <"req" | m, p, q, h, body>>
+                             | _                       -> <"done" | req0>)
+                        | _ -> <"err" | "invalid_content_length">))
+              | _ -> go_hdr (rounds - 1) next))
+  in
+  go_hdr 16 ""
+
+def write_all_chunks client_fd resp =
+  let total = prim("bytes.len", resp) in
+  let rec go off =
+    match off >= total with
+    | true -> <>
+    | false ->
+        let rem = total - off in
+        let n = match rem < 8192 with | true -> rem | false -> 8192 in
+        let _ = prim("tcp.write", client_fd, prim("bytes.slice", resp, off, n)) in
+        go (off + n)
+  in
+  go 0
+
+export def serve_conn handler client_fd =
+  let resp =
+    match read_framed_req client_fd with
+    | <"done" | req> -> handler req
+    | <"err" | msg>  ->
+        json_response "400" "Bad Request" (<"jobj" | [ <"error", <"jstr" | msg>> ]>)
+    | _ ->
+        json_response "400" "Bad Request" (<"jobj" | [ <"error", <"jstr" | "framing_error">> ]>)
+  in
+  let _ = write_all_chunks client_fd resp in
+  prim("tcp.close", client_fd)
+
+export def handle_conn client_fd =
+  serve_conn (mux default_routes) client_fd

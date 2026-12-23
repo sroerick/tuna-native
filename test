@@ -1,0 +1,21 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cmp seed/tcvm bin/tcvm
+bin/tuna pack app/hello examples/hello.tuna "$tmp/hello.tpack" >/dev/null
+bin/tuna verify "$tmp/hello.tpack"
+bin/tuna build examples/hello.tuna "$tmp/hello"
+[[ $("$tmp/hello" world) == 'hello, world' ]]
+bin/tuna build examples/check.tuna "$tmp/check"
+[[ $("$tmp/check" "$(cat examples/core_laws.tpf)") == verified ]]
+[[ $("$tmp/check" '(theorem wrong (forall (x y) (= x y)) (reduce))') == rejected ]]
+echo 'Native builds, typing and proof checks passed'
+./test-verify
+./test-prove
+./test-check
+./test-inspect
+./test-perf
+./test-aot
+./test-aot-slices

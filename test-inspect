@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+bin/tuna pack app/hello examples/hello.tuna "$work/hello.tpack" >/dev/null
+bin/tuna inspect "$work/hello.tpack" > "$work/out"
+grep -E '^package app/hello 0\.1\.0 root=[0-9a-f]{64} ' "$work/out"
+grep -E '^def main dag=[0-9]+ tree=[0-9]+ dup=[0-9]+x depth=[0-9]+ s_comb=[0-9]+ triage=[0-9]+' "$work/out"
+
+echo 'Native intensional inspect checks passed'

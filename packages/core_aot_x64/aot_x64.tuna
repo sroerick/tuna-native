@@ -1,0 +1,3244 @@
+-- core/aot_x64: Pure-Tuna Ahead-of-Time x86-64 `ext_jet` Compiler (v2, caps [])
+--
+-- Level 2b Full-Language AOT x86-64 Compiler:
+--   * Scalar unboxed `#int`, `#bool`, `#bytes` + boxed `#tree` VM handles
+--   * Tuples/forks, stems, leaves, lists, rose tags, records, `.field`, string/kw literals
+--   * Full structural pattern matching (`p_fork`, `p_cons`, `p_list`, `p_rose`, `p_stem`,
+--     `p_leaf`, `p_str`, `p_kw`, `p_num`, `p_bool`) + `let <pat> = ...`
+--   * Balanced O(log K) binary-search decision trees for integer `match`es (>= 6 arms)
+--   * Local `let rec` tail-recursive loops (zero closure allocation, zero stack growth!)
+--   * Direct native fast-calls for `core/std` (`list_len`, `list_rev`, `kv_get`, `kv_has`,
+--     `kv_set`, `list_mem`, `bytes_cmp`, `list_append`, `bytes_len`, `bytes_at`,
+--     `bytes_slice`, `int_to_bytes`) + 0-arg top-level constant folding
+--   * Internal functions up to arity 6; exported AOT entries arity 1..4
+--
+-- 100% intensional: every AOT-compiled export stays paired with its exact canonical
+-- Tree Calculus DAG (`canon_h`) via `ext_jet`, and any runtime edge case or unexpected
+-- tree shape returns `-2` to transparently fall back to canonical reduction.
+
+import "core/std" [
+  list_len, list_rev, list_concat,
+  kv_get, int_to_bytes, bytes_len, bytes_at, bytes_slice,
+  hex_val, byte_str
+]
+import "core/asm" [
+  u64_le, asm_pack_items, asm_assemble_fast, asm_find_fast,
+  rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8, r9, r10, r11, r12, r13, r14, r15,
+  x_bytes, x_label, x_align,
+  x_mov_imm64, x_mov_abs64, x_mov_rr, x_add_rr, x_sub_rr, x_imul_rr,
+  x_cqo, x_idiv_r, x_cmp_rr, x_cmp_ri, x_test_rr, x_test_ri,
+  x_add_ri, x_sub_ri, x_shl_ri, x_shr_ri, x_sar_ri,
+  x_and_rr, x_or_rr, x_xor_rr, x_and_ri, x_or_ri, x_xor_ri,
+  x_shl_cl, x_shr_cl, x_sar_cl, x_neg_r, x_not_r, x_setcc_rax,
+  x_push, x_pop, x_load_disp, x_store_disp,
+  x_load_sib8, x_store_sib8, x_load_u8_sib1,
+  x_jmp, x_jz, x_jnz, x_jl, x_jge, x_jg, x_jle,
+  x_call, x_ret
+]
+import "core/tcvm_heap_x64" [
+  vm_off_nodes, vm_off_cap, vm_off_top, vm_off_ints,
+  vm_off_b_off, vm_off_b_len, vm_off_b_buf, vm_off_b_buf_top,
+  vm_off_stack, vm_off_k_cap, vm_off_sp,
+  tag_leaf, tag_stem, tag_fork, tag_ext, mask30
+]
+import "core/source_check_parse" [parse_source_items]
+import "core/tcvm_rim_x64" [compile_tuna_exe_aot]
+
+-- ── 1. O(log N) Integer Radix Map & TPK3 Export Merkle-Hash Extractor ───────
+
+def map_put k v m = <k, v> :: m
+
+def rec imap_get t k =
+  match t with
+  | <> -> <"none" |>
+  | <"n" | v, l, r> ->
+      if k == 0 then v
+      else if k % 2 == 0 then imap_get l (k / 2)
+      else imap_get r (k / 2)
+  | _ -> <"none" |>
+
+def rec imap_set t k val =
+  match t with
+  | <> ->
+      if k == 0 then <"n" | <"some" | val>, <>, <>>
+      else if k % 2 == 0 then <"n" | <"none" |>, imap_set <> (k / 2) val, <>>
+      else <"n" | <"none" |>, <>, imap_set <> (k / 2) val>
+  | <"n" | v, l, r> ->
+      if k == 0 then <"n" | <"some" | val>, l, r>
+      else if k % 2 == 0 then <"n" | v, imap_set l (k / 2) val, r>
+      else <"n" | v, l, imap_set r (k / 2) val>
+  | _ -> t
+
+def hex64_to_raw32 hex_s =
+  let rec go i acc =
+    if i >= 64 then acc
+    else
+      let hi = hex_val (bytes_at hex_s i) in
+      let lo = hex_val (bytes_at hex_s (i + 1)) in
+      go (i + 2) (acc ++ byte_str (hi * 16 + lo))
+  in
+  go 0 ""
+
+def u32_be bs off =
+  bytes_at bs off * 16777216
+  + bytes_at bs (off + 1) * 65536
+  + bytes_at bs (off + 2) * 256
+  + bytes_at bs (off + 3)
+
+def u32_le_read bs off =
+  bytes_at bs off
+  + bytes_at bs (off + 1) * 256
+  + bytes_at bs (off + 2) * 65536
+  + bytes_at bs (off + 3) * 16777216
+
+def read_varint bs pos =
+  let rec go p val mult =
+    let b = bytes_at bs p in
+    let lo = b % 128 in
+    let nval = val + lo * mult in
+    if b < 128 then <nval, p + 1>
+    else go (p + 1) nval (mult * 128)
+  in
+  go pos 0 1
+
+def parse_tpk3_nodes bs ncount =
+  let rec go id pos tbl =
+    if id > ncount then tbl
+    else
+      let tag = bytes_at bs pos in
+      if tag == 1 then
+        let <a, p2> = read_varint bs (pos + 1) in
+        go (id + 1) p2 (imap_set tbl id (<1, a, 0>))
+      else
+        let <a, p2> = read_varint bs (pos + 1) in
+        let <b, p3> = read_varint bs p2 in
+        go (id + 1) p3 (imap_set tbl id (<2, a, b>))
+  in
+  go 1 44 <>
+
+def decode_uint_node nodes nid =
+  let rec go u val bit =
+    if u == 0 then val
+    else
+      match imap_get nodes u with
+      | <"some" | <2, a, b>> ->
+          let is_one =
+            match imap_get nodes a with
+            | <"some" | <1, _, _>> -> true
+            | _ -> false
+          in
+          let nv = if is_one then val + bit else val in
+          go b nv (bit * 2)
+      | _ -> val
+  in
+  go nid 0 1
+
+def decode_bytes_node nodes nid =
+  let rec go u acc =
+    if u == 0 then acc
+    else
+      match imap_get nodes u with
+      | <"some" | <2, a, b>> ->
+          let ch = decode_uint_node nodes a in
+          go b (acc ++ byte_str (ch % 256))
+      | _ -> acc
+  in
+  go nid ""
+
+def extract_pkg_def_ids nodes root_id =
+  let right_child u =
+    if u == 0 then 0
+    else
+      match imap_get nodes u with
+      | <"some" | <2, _, b>> -> b
+      | _ -> 0
+  in
+  let rec walk_kv u acc =
+    if u == 0 then list_rev acc
+    else
+      match imap_get nodes u with
+      | <"some" | <2, pair_id, rest>> ->
+          let acc2 =
+            match imap_get nodes pair_id with
+            | <"some" | <2, k_id, v_id>> ->
+                <decode_bytes_node nodes k_id, v_id> :: acc
+            | _ -> acc
+          in
+          walk_kv rest acc2
+      | _ -> list_rev acc
+  in
+  let r1 = right_child root_id in
+  let r2 = right_child r1 in
+  let r3 = right_child r2 in
+  let r4 = right_child r3 in
+  let defs_kv = right_child r4 in
+  walk_kv defs_kv []
+
+def merkle_leaf_raw = hex64_to_raw32 (prim("bytes.sha256", "\x00"))
+
+def compute_node_hash nodes memo_in target_id =
+  let rec go stk memo =
+    match stk with
+    | [] -> memo
+    | <0, u> :: rest ->
+        if u == 0 then go rest memo
+        else
+          (match imap_get memo u with
+           | <"some" | _> -> go rest memo
+           | _ ->
+               (match imap_get nodes u with
+                | <"some" | <1, a, _>> -> go (<0, a> :: <1, u> :: rest) memo
+                | <"some" | <2, a, b>> -> go (<0, a> :: <0, b> :: <1, u> :: rest) memo
+                | _ -> go rest memo))
+    | <1, u> :: rest ->
+        (match imap_get memo u with
+         | <"some" | _> -> go rest memo
+         | _ ->
+             (match imap_get nodes u with
+              | <"some" | <1, a, _>> ->
+                  let ha =
+                    if a == 0 then merkle_leaf_raw
+                    else match imap_get memo a with | <"some" | h> -> h | _ -> merkle_leaf_raw
+                  in
+                  let hu = hex64_to_raw32 (prim("bytes.sha256", "\x01" ++ ha)) in
+                  go rest (imap_set memo u hu)
+              | <"some" | <2, a, b>> ->
+                  let ha =
+                    if a == 0 then merkle_leaf_raw
+                    else match imap_get memo a with | <"some" | h> -> h | _ -> merkle_leaf_raw
+                  in
+                  let hb =
+                    if b == 0 then merkle_leaf_raw
+                    else match imap_get memo b with | <"some" | h> -> h | _ -> merkle_leaf_raw
+                  in
+                  let hu = hex64_to_raw32 (prim("bytes.sha256", "\x02" ++ ha ++ hb)) in
+                  go rest (imap_set memo u hu)
+              | _ -> go rest memo))
+    | _ :: rest -> go rest memo
+  in
+  let memo2 = go [<0, target_id>] memo_in in
+  let h =
+    if target_id == 0 then merkle_leaf_raw
+    else match imap_get memo2 target_id with | <"some" | v> -> v | _ -> merkle_leaf_raw
+  in
+  <h, memo2>
+
+def tpk3_export_hashes_filtered bundle_bytes want_names =
+  if bytes_len bundle_bytes < 44 then []
+  else
+    let ncount = u32_be bundle_bytes 4 in
+    let root_id = u32_be bundle_bytes 8 in
+    let nodes = parse_tpk3_nodes bundle_bytes ncount in
+    let def_ids = extract_pkg_def_ids nodes root_id in
+    let rec go xs memo acc =
+      match xs with
+      | [] -> list_rev acc
+      | <name, nid> :: rest ->
+          (match kv_get name want_names with
+           | <"some" | _> ->
+               let <h, memo2> = compute_node_hash nodes memo nid in
+               go rest memo2 (<name, h> :: acc)
+           | _ -> go rest memo acc)
+      | _ :: rest -> go rest memo acc
+    in
+    go def_ids <> []
+
+export def tpk3_export_hashes bundle_bytes =
+  if bytes_len bundle_bytes < 44 then []
+  else
+    let ncount = u32_be bundle_bytes 4 in
+    let root_id = u32_be bundle_bytes 8 in
+    let nodes = parse_tpk3_nodes bundle_bytes ncount in
+    let def_ids = extract_pkg_def_ids nodes root_id in
+    let rec go xs memo acc =
+      match xs with
+      | [] -> list_rev acc
+      | <name, nid> :: rest ->
+          let <h, memo2> = compute_node_hash nodes memo nid in
+          go rest memo2 (<name, h> :: acc)
+      | _ :: rest -> go rest memo acc
+    in
+    go def_ids <> []
+
+-- ── 2. Imports, 0-Arg Constant Folding & String Literal Pool ────────────────
+
+def all_known_std_fns = [
+  "list_len"; "list_rev"; "list_mem"; "list_append"; "list_take"; "list_map";
+  "kv_get"; "kv_has"; "kv_set";
+  "bytes_len"; "bytes_at"; "bytes_slice"; "bytes_cmp"; "bytes_join";
+  "int_to_bytes";
+  "int_band"; "int_bor"; "int_bxor"; "int_bnot";
+  "int_shl"; "int_shr"; "int_ashr";
+  "max_int"; "min_int"; "abs_int"
+]
+
+def is_known_std_fn name =
+  let rec go xs =
+    match xs with
+    | [] -> false
+    | h :: t -> if h == name then true else go t
+  in
+  go all_known_std_fns
+
+def extract_std_map items =
+  let rec add_all xs acc =
+    match xs with
+    | [] -> acc
+    | h :: t -> add_all t (map_put h h acc)
+  in
+  let rec go_syms xs acc =
+    match xs with
+    | [] -> acc
+    | <orig, alias> :: rest ->
+        if is_known_std_fn orig then go_syms rest (map_put alias orig acc)
+        else go_syms rest acc
+    | _ :: rest -> go_syms rest acc
+  in
+  let rec go xs acc =
+    match xs with
+    | [] -> acc
+    | <"import" | "core/std", []> :: rest -> go rest (add_all all_known_std_fns acc)
+    | <"import" | "core/std", syms> :: rest -> go rest (go_syms syms acc)
+    | _ :: rest -> go rest acc
+  in
+  go items []
+
+def rec eval_const_expr consts expr =
+  match expr with
+  | <"e_num" | n> -> <"some" | <"c_int" | n>>
+  | <"e_bool" | b> -> <"some" | <"c_bool" | b>>
+  | <"e_str" | s> -> <"some" | <"c_str" | s>>
+  | <"e_kw" | s> -> <"some" | <"c_str" | s>>
+  | <"e_leaf" |> -> <"some" | <"c_leaf" |>>
+  | <"e_list" | []> -> <"some" | <"c_leaf" |>>
+  | <"e_var" | v> -> kv_get v consts
+  | <"e_neg" | e> ->
+      (match eval_const_expr consts e with
+       | <"some" | <"c_int" | n>> -> <"some" | <"c_int" | 0 - n>>
+       | _ -> <"none" |>)
+  | <"e_binop" | op, a, b> ->
+      (match eval_const_expr consts a with
+       | <"some" | <"c_int" | va>> ->
+           (match eval_const_expr consts b with
+            | <"some" | <"c_int" | vb>> ->
+                (cond
+                 | op == "+" -> <"some" | <"c_int" | va + vb>>
+                 | op == "-" -> <"some" | <"c_int" | va - vb>>
+                 | op == "*" -> <"some" | <"c_int" | va * vb>>
+                 | op == "/" && vb != 0 -> <"some" | <"c_int" | va / vb>>
+                 | op == "%" && vb != 0 -> <"some" | <"c_int" | va % vb>>
+                 | _ -> <"none" |>)
+            | _ -> <"none" |>)
+       | <"some" | <"c_str" | sa>> ->
+           (match eval_const_expr consts b with
+            | <"some" | <"c_str" | sb>> ->
+                if op == "++" then <"some" | <"c_str" | sa ++ sb>> else <"none" |>
+            | _ -> <"none" |>)
+       | _ -> <"none" |>)
+  | _ -> <"none" |>
+
+def extract_const_defs items =
+  let rec go xs acc =
+    match xs with
+    | [] -> acc
+    | <"def" | name, _, false, [], body> :: rest ->
+        (match eval_const_expr acc body with
+         | <"some" | cval> -> go rest (map_put name cval acc)
+         | _ -> go rest acc)
+    | <"def" | name, _, false, [_], <"e_str" | s>> :: rest ->
+        if bytes_len s > 0 then go rest (map_put name (<"c_strfn" | s>) acc)
+        else go rest acc
+    | _ :: rest -> go rest acc
+  in
+  go items []
+
+def intern_lit s pool =
+  if bytes_len s == 0 then pool
+  else
+    let <nid, tbl, entries> = pool in
+    match kv_get s tbl with
+    | <"some" | _> -> pool
+    | _ -> <nid + 1, map_put s nid tbl, <nid, s> :: entries>
+
+def rec collect_lits_pat pat pool =
+  match pat with
+  | <"p_str" | s> -> intern_lit s pool
+  | <"p_kw" | s> -> intern_lit s pool
+  | <"p_stem" | p> -> collect_lits_pat p pool
+  | <"p_fork" | a, b> -> collect_lits_pat b (collect_lits_pat a pool)
+  | <"p_cons" | a, b> -> collect_lits_pat b (collect_lits_pat a pool)
+  | <"p_list" | ps> ->
+      let rec go xs pl =
+        match xs with
+        | [] -> pl
+        | h :: t -> go t (collect_lits_pat h pl)
+      in
+      go ps pool
+  | <"p_rose" | tag, ps> ->
+      let p1 = intern_lit tag pool in
+      let rec go xs pl =
+        match xs with
+        | [] -> pl
+        | h :: t -> go t (collect_lits_pat h pl)
+      in
+      go ps p1
+  | _ -> pool
+
+def rec collect_lits_expr consts expr pool =
+  match expr with
+  | <"e_str" | s> -> intern_lit s pool
+  | <"e_kw" | s> -> intern_lit s pool
+  | <"e_var" | v> ->
+      (match kv_get v consts with
+       | <"some" | <"c_str" | s>> -> intern_lit s pool
+       | _ -> pool)
+  | <"e_neg" | e> -> collect_lits_expr consts e pool
+  | <"e_not" | e> -> collect_lits_expr consts e pool
+  | <"e_stem" | e> -> collect_lits_expr consts e pool
+  | <"e_fork" | a, b> -> collect_lits_expr consts b (collect_lits_expr consts a pool)
+  | <"e_cons" | a, b> -> collect_lits_expr consts b (collect_lits_expr consts a pool)
+  | <"e_binop" | _, a, b> -> collect_lits_expr consts b (collect_lits_expr consts a pool)
+  | <"e_app" | f, a> -> collect_lits_expr consts a (collect_lits_expr consts f pool)
+  | <"e_field" | lhs, fname> -> collect_lits_expr consts lhs (intern_lit fname pool)
+  | <"e_list" | xs> ->
+      let rec go l pl = match l with | [] -> pl | h :: t -> go t (collect_lits_expr consts h pl) in
+      go xs pool
+  | <"e_rose" | tag, xs> ->
+      let p1 = intern_lit tag pool in
+      let rec go l pl = match l with | [] -> pl | h :: t -> go t (collect_lits_expr consts h pl) in
+      go xs p1
+  | <"e_record" | fields> ->
+      let rec go l pl =
+        match l with
+        | [] -> pl
+        | <k, v> :: t -> go t (collect_lits_expr consts v (intern_lit k pl))
+        | _ :: t -> go t pl
+      in
+      go fields pool
+  | <"e_prim" | _, args> ->
+      let rec go l pl = match l with | [] -> pl | h :: t -> go t (collect_lits_expr consts h pl) in
+      go args pool
+  | <"e_let" | _, _, _, val, body> ->
+      collect_lits_expr consts body (collect_lits_expr consts val pool)
+  | <"e_let_pat" | pat, val, body> ->
+      let p1 = collect_lits_pat pat pool in
+      collect_lits_expr consts body (collect_lits_expr consts val p1)
+  | <"e_match" | scrut, arms> ->
+      let p1 = collect_lits_expr consts scrut pool in
+      let rec go l pl =
+        match l with
+        | [] -> pl
+        | <"arm" | pat, guard, body> :: t ->
+            let p2 = collect_lits_pat pat pl in
+            let p3 = match guard with | <g> -> collect_lits_expr consts g p2 | _ -> p2 in
+            go t (collect_lits_expr consts body p3)
+        | _ :: t -> go t pl
+      in
+      go arms p1
+  | _ -> pool
+
+-- ── 3. Sound 4-Rep Type & Eligibility Inference (#int/#bool/#bytes/#tree) ───
+
+def collect_app expr =
+  let rec go e args =
+    match e with
+    | <"e_app" | f, a> -> go f (a :: args)
+    | <"e_var" | name> -> <"call" | name, args>
+    | _ -> <"other" |>
+  in
+  go expr []
+
+def add_hint v ty hints =
+  match kv_get v hints with
+  | <"some" | old> -> if old == ty then hints else map_put v #tree hints
+  | _ -> map_put v ty hints
+
+def hint_var e ty hints =
+  match e with
+  | <"e_var" | v> -> add_hint v ty hints
+  | _ -> hints
+
+def is_int_arith_op op =
+  op == "+" || op == "-" || op == "*" || op == "/" || op == "%"
+
+def is_int_cmp_op op =
+  op == "<" || op == "<=" || op == ">" || op == ">="
+
+def is_int_prim2 pname =
+  pname == "int.add" || pname == "int.sub" || pname == "int.mul"
+  || pname == "int.div" || pname == "int.mod" || pname == "int.cmp"
+  || pname == "int.band" || pname == "int.bor" || pname == "int.bxor"
+  || pname == "int.shl" || pname == "int.shr" || pname == "int.ashr"
+
+def std_fn_sig canon_name =
+  cond
+  | canon_name == "list_len"    -> <"ok" | [#tree], #int>
+  | canon_name == "list_rev"    -> <"ok" | [#tree], #tree>
+  | canon_name == "list_take"   -> <"ok" | [#int; #tree], #tree>
+  | canon_name == "kv_get"      -> <"ok" | [#tree; #tree], #tree>
+  | canon_name == "kv_has"      -> <"ok" | [#tree; #tree], #bool>
+  | canon_name == "kv_set"      -> <"ok" | [#tree; #tree; #tree], #tree>
+  | canon_name == "list_mem"    -> <"ok" | [#tree; #tree], #bool>
+  | canon_name == "bytes_cmp"   -> <"ok" | [#tree; #tree], #int>
+  | canon_name == "bytes_join"  -> <"ok" | [#tree; #tree], #tree>
+  | canon_name == "list_append" -> <"ok" | [#tree; #tree], #tree>
+  | canon_name == "bytes_len"   -> <"ok" | [#bytes], #int>
+  | canon_name == "bytes_at"    -> <"ok" | [#bytes; #int], #int>
+  | canon_name == "bytes_slice" -> <"ok" | [#bytes; #int; #int], #tree>
+  | canon_name == "int_to_bytes" -> <"ok" | [#int], #tree>
+  | canon_name == "int_band" || canon_name == "int_bor" || canon_name == "int_bxor"
+    || canon_name == "int_shl" || canon_name == "int_shr" || canon_name == "int_ashr"
+    || canon_name == "max_int" || canon_name == "min_int" -> <"ok" | [#int; #int], #int>
+  | canon_name == "int_bnot" || canon_name == "abs_int" -> <"ok" | [#int], #int>
+  | _ -> <"no" |>
+
+def pat_scrut_hint pat =
+  match pat with
+  | <"p_num" | _> -> <"some" | #int>
+  | <"p_bool" | _> -> <"some" | #bool>
+  | <"p_leaf" |> -> <"some" | #tree>
+  | <"p_stem" | _> -> <"some" | #tree>
+  | <"p_fork" | _, _> -> <"some" | #tree>
+  | <"p_cons" | _, _> -> <"some" | #tree>
+  | <"p_list" | _> -> <"some" | #tree>
+  | <"p_rose" | _, _> -> <"some" | #tree>
+  | <"p_str" | _> -> <"some" | #tree>
+  | <"p_kw" | _> -> <"some" | #tree>
+  | _ -> <"none" |>
+
+def rec collect_hints_expr std_map expr hints =
+  match expr with
+  | <"e_not" | e> -> collect_hints_expr std_map e (hint_var e #bool hints)
+  | <"e_neg" | e> -> collect_hints_expr std_map e (hint_var e #int hints)
+  | <"e_stem" | e> -> collect_hints_expr std_map e hints
+  | <"e_fork" | a, b> -> collect_hints_expr std_map b (collect_hints_expr std_map a hints)
+  | <"e_cons" | a, b> -> collect_hints_expr std_map b (collect_hints_expr std_map a hints)
+  | <"e_field" | lhs, _> -> collect_hints_expr std_map lhs (hint_var lhs #tree hints)
+  | <"e_list" | xs> ->
+      let rec go l acc = match l with | [] -> acc | h :: t -> go t (collect_hints_expr std_map h acc) in
+      go xs hints
+  | <"e_rose" | _, xs> ->
+      let rec go l acc = match l with | [] -> acc | h :: t -> go t (collect_hints_expr std_map h acc) in
+      go xs hints
+  | <"e_record" | fields> ->
+      let rec go l acc =
+        match l with
+        | [] -> acc
+        | <_, v> :: t -> go t (collect_hints_expr std_map v acc)
+        | _ :: t -> go t acc
+      in
+      go fields hints
+  | <"e_binop" | op, a, b> ->
+      let h1 =
+        cond
+        | op == "&&" || op == "||" -> hint_var b #bool (hint_var a #bool hints)
+        | is_int_arith_op op || is_int_cmp_op op -> hint_var b #int (hint_var a #int hints)
+        | op == "++" -> hint_var b #tree (hint_var a #tree hints)
+        | _ -> hints
+      in
+      collect_hints_expr std_map b (collect_hints_expr std_map a h1)
+  | <"e_prim" | pname, args> ->
+      let h1 =
+        cond
+        | is_int_prim2 pname ->
+            (match args with | [a; b] -> hint_var b #int (hint_var a #int hints) | _ -> hints)
+        | pname == "int.bnot" || pname == "int.to_bytes" ->
+            (match args with | [a] -> hint_var a #int hints | _ -> hints)
+        | pname == "bytes.len" ->
+            (match args with | [s] -> hint_var s #bytes hints | _ -> hints)
+        | pname == "bytes.at" ->
+            (match args with | [s; i] -> hint_var i #int (hint_var s #bytes hints) | _ -> hints)
+        | pname == "bytes.slice" ->
+            (match args with | [s; i; l] -> hint_var l #int (hint_var i #int (hint_var s #bytes hints)) | _ -> hints)
+        | pname == "bytes.concat" || pname == "bytes.eq" || pname == "tree.eq" ->
+            (match args with | [a; b] -> hint_var b #tree (hint_var a #tree hints) | _ -> hints)
+        | pname == "bytes.to_int" || pname == "tree.size" ->
+            (match args with | [a] -> hint_var a #tree hints | _ -> hints)
+        | _ -> hints
+      in
+      let rec go_args l acc = match l with | [] -> acc | x :: t -> go_args t (collect_hints_expr std_map x acc) in
+      go_args args h1
+  | <"e_let" | _, _, _, val, body> ->
+      collect_hints_expr std_map body (collect_hints_expr std_map val hints)
+  | <"e_let_pat" | pat, val, body> ->
+      let h1 =
+        match pat_scrut_hint pat with
+        | <"some" | ht> -> hint_var val ht hints
+        | _ -> hints
+      in
+      collect_hints_expr std_map body (collect_hints_expr std_map val h1)
+  | <"e_match" | scrut, arms> ->
+      let h1 = collect_hints_expr std_map scrut hints in
+      let h2 =
+        let rec scan_arms xs acc =
+          match xs with
+          | [] -> acc
+          | <"arm" | pat, _, _> :: rest ->
+              (match pat_scrut_hint pat with
+               | <"some" | ht> -> scan_arms rest (hint_var scrut ht acc)
+               | _ -> scan_arms rest acc)
+          | _ :: rest -> scan_arms rest acc
+        in
+        scan_arms arms h1
+      in
+      let rec go_arms xs acc =
+        match xs with
+        | [] -> acc
+        | <"arm" | _, guard, body> :: rest ->
+            let a1 = match guard with | <g> -> collect_hints_expr std_map g acc | _ -> acc in
+            go_arms rest (collect_hints_expr std_map body a1)
+        | _ :: rest -> go_arms rest acc
+      in
+      go_arms arms h2
+  | <"e_app" | _, _> ->
+      (match collect_app expr with
+       | <"call" | fname, args> ->
+           let h1 =
+             match kv_get fname std_map with
+             | <"some" | cname> ->
+                 (match std_fn_sig cname with
+                  | <"ok" | ptys, _> ->
+                      let rec bind_h ps as_ acc =
+                        match <ps, as_> with
+                        | <pt :: pr, a :: ar> -> bind_h pr ar (hint_var a pt acc)
+                        | _ -> acc
+                      in
+                      bind_h ptys args hints
+                  | _ -> hints)
+             | _ -> hints
+           in
+           let rec go_args l acc = match l with | [] -> acc | x :: t -> go_args t (collect_hints_expr std_map x acc) in
+           go_args args h1
+       | _ -> hints)
+  | _ -> hints
+
+def build_param_types_raw std_map params body =
+  let hints = collect_hints_expr std_map body [] in
+  let rec go ps acc =
+    match ps with
+    | [] -> list_rev acc
+    | p :: rest ->
+        let ty = match kv_get p hints with | <"some" | t> -> t | _ -> #any in
+        go rest (<p, ty> :: acc)
+  in
+  go params []
+
+def rec propagate_call_hints sigs expr hints =
+  match expr with
+  | <"e_neg" | e> -> propagate_call_hints sigs e hints
+  | <"e_not" | e> -> propagate_call_hints sigs e hints
+  | <"e_stem" | e> -> propagate_call_hints sigs e hints
+  | <"e_fork" | a, b> -> propagate_call_hints sigs b (propagate_call_hints sigs a hints)
+  | <"e_cons" | a, b> -> propagate_call_hints sigs b (propagate_call_hints sigs a hints)
+  | <"e_field" | lhs, _> -> propagate_call_hints sigs lhs hints
+  | <"e_binop" | _, a, b> -> propagate_call_hints sigs b (propagate_call_hints sigs a hints)
+  | <"e_list" | xs> ->
+      let rec go l acc = match l with | [] -> acc | h :: t -> go t (propagate_call_hints sigs h acc) in
+      go xs hints
+  | <"e_rose" | _, xs> ->
+      let rec go l acc = match l with | [] -> acc | h :: t -> go t (propagate_call_hints sigs h acc) in
+      go xs hints
+  | <"e_record" | fields> ->
+      let rec go l acc =
+        match l with | [] -> acc | <_, v> :: t -> go t (propagate_call_hints sigs v acc) | _ :: t -> go t acc
+      in
+      go fields hints
+  | <"e_prim" | _, args> ->
+      let rec go l acc = match l with | [] -> acc | h :: t -> go t (propagate_call_hints sigs h acc) in
+      go args hints
+  | <"e_let" | _, _, _, val, body> ->
+      propagate_call_hints sigs body (propagate_call_hints sigs val hints)
+  | <"e_let_pat" | _, val, body> ->
+      propagate_call_hints sigs body (propagate_call_hints sigs val hints)
+  | <"e_match" | scrut, arms> ->
+      let h1 = propagate_call_hints sigs scrut hints in
+      let rec go l acc =
+        match l with
+        | [] -> acc
+        | <"arm" | _, guard, body> :: t ->
+            let a1 = match guard with | <g> -> propagate_call_hints sigs g acc | _ -> acc in
+            go t (propagate_call_hints sigs body a1)
+        | _ :: t -> go t acc
+      in
+      go arms h1
+  | <"e_app" | _, _> ->
+      (match collect_app expr with
+       | <"call" | fname, args> ->
+           let h1 =
+             match kv_get fname sigs with
+             | <"some" | <"sig" | ptypes, _>> ->
+                 let rec bind_h ps as_ acc =
+                   match <ps, as_> with
+                   | <<_, pt> :: pr, a :: ar> ->
+                       let acc2 = if pt == #any then acc else hint_var a pt acc in
+                       bind_h pr ar acc2
+                   | _ -> acc
+                 in
+                 bind_h ptypes args hints
+             | _ -> hints
+           in
+           let rec go l acc = match l with | [] -> acc | h :: t -> go t (propagate_call_hints sigs h acc) in
+           go args h1
+       | _ -> hints)
+  | _ -> hints
+
+def resolve_any_cands cands =
+  let make_sigs cs =
+    let rec go l acc =
+      match l with
+      | [] -> list_rev acc
+      | <"cand" | name, _, _, ptypes, _> :: t -> go t (<name, <"sig" | ptypes, #tree>> :: acc)
+      | _ :: t -> go t acc
+    in
+    go cs []
+  in
+  let rec has_any ps =
+    match ps with
+    | [] -> false
+    | <_, #any> :: _ -> true
+    | _ :: pr -> has_any pr
+  in
+  let step cs =
+    let sigs = make_sigs cs in
+    let rec go l acc =
+      match l with
+      | [] -> list_rev acc
+      | <"cand" | name, exp, irec, ptypes, body> :: t ->
+          if not (has_any ptypes) then
+            go t (<"cand" | name, exp, irec, ptypes, body> :: acc)
+          else
+            let ch = propagate_call_hints sigs body [] in
+            let rec upd ps pa =
+              match ps with
+              | [] -> list_rev pa
+              | <pn, pt> :: pr ->
+                  let npt =
+                    if pt != #any then pt
+                    else match kv_get pn ch with | <"some" | ht> -> ht | _ -> #any
+                  in
+                  upd pr (<pn, npt> :: pa)
+            in
+            go t (<"cand" | name, exp, irec, upd ptypes [], body> :: acc)
+      | _ :: t -> go t acc
+    in
+    go cs []
+  in
+  if list_len cands > 80 then
+    let rec fin_ps ps acc =
+      match ps with
+      | [] -> list_rev acc
+      | <pn, pt> :: pr -> fin_ps pr (<pn, if pt == #any then #tree else pt> :: acc)
+    in
+    let rec fin cs acc =
+      match cs with
+      | [] -> list_rev acc
+      | <"cand" | name, exp, irec, ptypes, body> :: t ->
+          fin t (<"cand" | name, exp, irec, fin_ps ptypes [], body> :: acc)
+      | _ :: t -> fin t acc
+    in
+    fin cands []
+  else
+  let c1 = step cands in
+  let rec fin_ps ps acc =
+    match ps with
+    | [] -> list_rev acc
+    | <pn, pt> :: pr -> fin_ps pr (<pn, if pt == #any then #tree else pt> :: acc)
+  in
+  let rec fin cs acc =
+    match cs with
+    | [] -> list_rev acc
+    | <"cand" | name, exp, irec, ptypes, body> :: t ->
+        fin t (<"cand" | name, exp, irec, fin_ps ptypes [], body> :: acc)
+    | _ :: t -> fin t acc
+  in
+  fin c1 []
+
+def can_coerce from_ty to_ty =
+  if from_ty == to_ty then true
+  else if to_ty == #tree then true
+  else if from_ty == #tree then true
+  else false
+
+def unify_rep t1 t2 =
+  if t1 == t2 then t1 else #tree
+
+def rec check_pat pat scrut_ty env =
+  match pat with
+  | <"p_wild" |> -> <"ok" | env>
+  | <"p_var" | v> -> <"ok" | map_put v scrut_ty env>
+  | <"p_num" | _> ->
+      if scrut_ty == #int || scrut_ty == #tree then <"ok" | env> else <"no" |>
+  | <"p_bool" | _> ->
+      if scrut_ty == #bool || scrut_ty == #tree then <"ok" | env> else <"no" |>
+  | <"p_leaf" |> ->
+      if scrut_ty == #tree then <"ok" | env> else <"no" |>
+  | <"p_str" | _> ->
+      if scrut_ty == #tree || scrut_ty == #bytes then <"ok" | env> else <"no" |>
+  | <"p_kw" | _> ->
+      if scrut_ty == #tree || scrut_ty == #bytes then <"ok" | env> else <"no" |>
+  | <"p_stem" | p> ->
+      if scrut_ty == #tree then check_pat p #tree env else <"no" |>
+  | <"p_fork" | a, b> ->
+      if scrut_ty == #tree then
+        (match check_pat a #tree env with
+         | <"ok" | e1> -> check_pat b #tree e1
+         | _ -> <"no" |>)
+      else <"no" |>
+  | <"p_cons" | a, b> ->
+      if scrut_ty == #tree then
+        (match check_pat a #tree env with
+         | <"ok" | e1> -> check_pat b #tree e1
+         | _ -> <"no" |>)
+      else <"no" |>
+  | <"p_list" | ps> ->
+      if scrut_ty == #tree then
+        let rec go xs e =
+          match xs with
+          | [] -> <"ok" | e>
+          | h :: t ->
+              (match check_pat h #tree e with | <"ok" | e2> -> go t e2 | _ -> <"no" |>)
+        in
+        go ps env
+      else <"no" |>
+  | <"p_rose" | _, ps> ->
+      if scrut_ty == #tree then
+        let rec go xs e =
+          match xs with
+          | [] -> <"ok" | e>
+          | h :: t ->
+              (match check_pat h #tree e with | <"ok" | e2> -> go t e2 | _ -> <"no" |>)
+        in
+        go ps env
+      else <"no" |>
+  | _ -> <"no" |>
+
+def rec check_call_args check_e env lfns sigs ptypes args =
+  match <ptypes, args> with
+  | <[], []> -> true
+  | <<_, pt> :: pts, a :: rest> ->
+      (match check_e env lfns sigs a with
+       | <"ok" | ta> -> can_coerce ta pt && check_call_args check_e env lfns sigs pts rest
+       | _ -> false)
+  | _ -> false
+
+def rec check_call_types check_e env lfns sigs ptys args =
+  match <ptys, args> with
+  | <[], []> -> true
+  | <pt :: pts, a :: rest> ->
+      (match check_e env lfns sigs a with
+       | <"ok" | ta> -> can_coerce ta pt && check_call_types check_e env lfns sigs pts rest
+       | _ -> false)
+  | _ -> false
+
+def rec check_expr_list check_e env lfns sigs xs =
+  match xs with
+  | [] -> true
+  | h :: t ->
+      (match check_e env lfns sigs h with
+       | <"ok" | _> -> check_expr_list check_e env lfns sigs t
+       | _ -> false)
+
+def rec check_cond_arms check_e env lfns sigs arms exp_ty =
+  match arms with
+  | [] ->
+      (match exp_ty with
+       | <"some" | t> -> <"ok" | t>
+       | _ -> <"no" |>)
+  | <"arm" | <"p_wild" |>, guard, body> :: rest ->
+      let guard_ok =
+        match guard with
+        | <> -> true
+        | <g> ->
+            (match check_e env lfns sigs g with
+             | <"ok" | tg> -> can_coerce tg #bool
+             | _ -> false)
+        | _ -> false
+      in
+      if not guard_ok then <"no" |>
+      else
+        (match check_e env lfns sigs body with
+         | <"ok" | tb> ->
+             let next_ty =
+               match exp_ty with
+               | <"none" |> -> <"some" | tb>
+               | <"some" | t> -> <"some" | unify_rep t tb>
+               | _ -> <"some" | #tree>
+             in
+             check_cond_arms check_e env lfns sigs rest next_ty
+         | _ -> <"no" |>)
+  | _ -> <"no" |>
+
+def rec check_match_arms check_e env lfns sigs ts arms exp_ty =
+  match arms with
+  | [] ->
+      (match exp_ty with
+       | <"some" | t> -> <"ok" | t>
+       | _ -> <"no" |>)
+  | <"arm" | pat, guard, body> :: rest ->
+      (match check_pat pat ts env with
+       | <"ok" | env2> ->
+           let guard_ok =
+             match guard with
+             | <> -> true
+             | <g> ->
+                 (match check_e env2 lfns sigs g with
+                  | <"ok" | tg> -> can_coerce tg #bool
+                  | _ -> false)
+             | _ -> false
+           in
+           if not guard_ok then <"no" |>
+           else
+             (match check_e env2 lfns sigs body with
+              | <"ok" | tb> ->
+                  let next_ty =
+                    match exp_ty with
+                    | <"none" |> -> <"some" | tb>
+                    | <"some" | t> -> <"some" | unify_rep t tb>
+                    | _ -> <"some" | #tree>
+                  in
+                  check_match_arms check_e env lfns sigs ts rest next_ty
+              | _ -> <"no" |>)
+       | _ -> <"no" |>)
+  | _ -> <"no" |>
+
+def infer_local_fn_ptypes std_map params body =
+  let raw = build_param_types_raw std_map params body in
+  let rec go ps acc =
+    match ps with
+    | [] -> list_rev acc
+    | <pn, pt> :: rest -> go rest (<pn, if pt == #any then #tree else pt> :: acc)
+  in
+  go raw []
+
+def rec extend_env_ptypes ptypes env =
+  match ptypes with
+  | [] -> env
+  | <pn, pt> :: rest -> extend_env_ptypes rest (map_put pn pt env)
+
+def check_expr consts std_map env0 lfns0 sigs0 expr0 =
+  let rec ce env lfns sigs expr =
+    match expr with
+    | <"e_num" | _> -> <"ok" | #int>
+    | <"e_bool" | _> -> <"ok" | #bool>
+    | <"e_str" | _> -> <"ok" | #tree>
+    | <"e_kw" | _> -> <"ok" | #tree>
+    | <"e_leaf" |> -> <"ok" | #tree>
+    | <"e_var" | v> ->
+        (match kv_get v env with
+         | <"some" | ty> -> <"ok" | ty>
+         | _ ->
+             (match kv_get v consts with
+              | <"some" | <"c_int" | _>> -> <"ok" | #int>
+              | <"some" | <"c_bool" | _>> -> <"ok" | #bool>
+              | <"some" | <"c_str" | _>> -> <"ok" | #tree>
+              | <"some" | <"c_leaf" |>> -> <"ok" | #tree>
+              | _ -> <"no" |>))
+    | <"e_neg" | e> ->
+        (match ce env lfns sigs e with
+         | <"ok" | te> -> if can_coerce te #int then <"ok" | #int> else <"no" |>
+         | _ -> <"no" |>)
+    | <"e_not" | e> ->
+        (match ce env lfns sigs e with
+         | <"ok" | te> -> if can_coerce te #bool then <"ok" | #bool> else <"no" |>
+         | _ -> <"no" |>)
+    | <"e_stem" | e> ->
+        (match ce env lfns sigs e with | <"ok" | _> -> <"ok" | #tree> | _ -> <"no" |>)
+    | <"e_fork" | a, b> ->
+        (match ce env lfns sigs a with
+         | <"ok" | _> -> (match ce env lfns sigs b with | <"ok" | _> -> <"ok" | #tree> | _ -> <"no" |>)
+         | _ -> <"no" |>)
+    | <"e_cons" | a, b> ->
+        (match ce env lfns sigs a with
+         | <"ok" | _> -> (match ce env lfns sigs b with | <"ok" | _> -> <"ok" | #tree> | _ -> <"no" |>)
+         | _ -> <"no" |>)
+    | <"e_list" | xs> ->
+        if check_expr_list ce env lfns sigs xs then <"ok" | #tree> else <"no" |>
+    | <"e_rose" | _, xs> ->
+        if check_expr_list ce env lfns sigs xs then <"ok" | #tree> else <"no" |>
+    | <"e_record" | fields> ->
+        let rec chk_fs l =
+          match l with
+          | [] -> true
+          | <_, v> :: t -> (match ce env lfns sigs v with | <"ok" | _> -> chk_fs t | _ -> false)
+          | _ -> false
+        in
+        if chk_fs fields then <"ok" | #tree> else <"no" |>
+    | <"e_field" | lhs, _> ->
+        (match ce env lfns sigs lhs with
+         | <"ok" | tl> -> if can_coerce tl #tree then <"ok" | #tree> else <"no" |>
+         | _ -> <"no" |>)
+    | <"e_binop" | op, a, b> ->
+        (match ce env lfns sigs a with
+         | <"ok" | ta> ->
+             (match ce env lfns sigs b with
+              | <"ok" | tb> ->
+                  (cond
+                   | is_int_arith_op op && can_coerce ta #int && can_coerce tb #int -> <"ok" | #int>
+                   | is_int_cmp_op op && can_coerce ta #int && can_coerce tb #int -> <"ok" | #bool>
+                   | (op == "&&" || op == "||") && can_coerce ta #bool && can_coerce tb #bool -> <"ok" | #bool>
+                   | op == "==" || op == "!=" -> <"ok" | #bool>
+                   | op == "++" && can_coerce ta #bytes && can_coerce tb #bytes -> <"ok" | #tree>
+                   | _ -> <"no" |>)
+              | _ -> <"no" |>)
+         | _ -> <"no" |>)
+    | <"e_prim" | pname, args> ->
+        (cond
+         | is_int_prim2 pname ->
+             (match args with
+              | [a; b] ->
+                  (match ce env lfns sigs a with
+                   | <"ok" | ta> ->
+                       (match ce env lfns sigs b with
+                        | <"ok" | tb> -> if can_coerce ta #int && can_coerce tb #int then <"ok" | #int> else <"no" |>
+                        | _ -> <"no" |>)
+                   | _ -> <"no" |>)
+              | _ -> <"no" |>)
+         | pname == "int.bnot" ->
+             (match args with
+              | [a] -> (match ce env lfns sigs a with | <"ok" | ta> -> if can_coerce ta #int then <"ok" | #int> else <"no" |> | _ -> <"no" |>)
+              | _ -> <"no" |>)
+         | pname == "int.to_bytes" ->
+             (match args with
+              | [a] -> (match ce env lfns sigs a with | <"ok" | ta> -> if can_coerce ta #int then <"ok" | #tree> else <"no" |> | _ -> <"no" |>)
+              | _ -> <"no" |>)
+         | pname == "bytes.to_int" ->
+             (match args with
+              | [a] -> (match ce env lfns sigs a with | <"ok" | ta> -> if can_coerce ta #bytes then <"ok" | #tree> else <"no" |> | _ -> <"no" |>)
+              | _ -> <"no" |>)
+         | pname == "bytes.len" ->
+             (match args with
+              | [s] -> (match ce env lfns sigs s with | <"ok" | ts> -> if can_coerce ts #bytes then <"ok" | #int> else <"no" |> | _ -> <"no" |>)
+              | _ -> <"no" |>)
+         | pname == "bytes.at" ->
+             (match args with
+              | [s; i] ->
+                  (match ce env lfns sigs s with
+                   | <"ok" | ts> ->
+                       (match ce env lfns sigs i with
+                        | <"ok" | ti> -> if can_coerce ts #bytes && can_coerce ti #int then <"ok" | #int> else <"no" |>
+                        | _ -> <"no" |>)
+                   | _ -> <"no" |>)
+              | _ -> <"no" |>)
+         | pname == "bytes.slice" ->
+             (match args with
+              | [s; off; ln] ->
+                  (match ce env lfns sigs s with
+                   | <"ok" | ts> ->
+                       (match ce env lfns sigs off with
+                        | <"ok" | toff> ->
+                            (match ce env lfns sigs ln with
+                             | <"ok" | tln> ->
+                                 if can_coerce ts #bytes && can_coerce toff #int && can_coerce tln #int then <"ok" | #tree>
+                                 else <"no" |>
+                             | _ -> <"no" |>)
+                        | _ -> <"no" |>)
+                   | _ -> <"no" |>)
+              | _ -> <"no" |>)
+         | pname == "bytes.concat" ->
+             (match args with
+              | [a; b] ->
+                  (match ce env lfns sigs a with
+                   | <"ok" | ta> ->
+                       (match ce env lfns sigs b with
+                        | <"ok" | tb> -> if can_coerce ta #bytes && can_coerce tb #bytes then <"ok" | #tree> else <"no" |>
+                        | _ -> <"no" |>)
+                   | _ -> <"no" |>)
+              | _ -> <"no" |>)
+         | pname == "bytes.eq" || pname == "tree.eq" ->
+             (match args with
+              | [a; b] ->
+                  (match ce env lfns sigs a with
+                   | <"ok" | _> -> (match ce env lfns sigs b with | <"ok" | _> -> <"ok" | #bool> | _ -> <"no" |>)
+                   | _ -> <"no" |>)
+              | _ -> <"no" |>)
+         | pname == "tree.size" ->
+             (match args with
+              | [a] -> (match ce env lfns sigs a with | <"ok" | _> -> <"ok" | #int> | _ -> <"no" |>)
+              | _ -> <"no" |>)
+         | _ -> <"no" |>)
+    | <"e_let" | name, false, [], val, body> ->
+        (match ce env lfns sigs val with
+         | <"ok" | tv> -> ce (map_put name tv env) lfns sigs body
+         | _ -> <"no" |>)
+    | <"e_let" | name, _, params, val, body> ->
+        let lptypes = infer_local_fn_ptypes std_map params val in
+        let lenv = extend_env_ptypes lptypes env in
+        let lfns_guess = map_put name (<"sig" | lptypes, #tree>) lfns in
+        (match ce lenv lfns_guess sigs val with
+         | <"ok" | rty1> ->
+             ce env (map_put name (<"sig" | lptypes, rty1>) lfns) sigs body
+         | _ -> <"no" |>)
+    | <"e_let_pat" | pat, val, body> ->
+        (match ce env lfns sigs val with
+         | <"ok" | tv> ->
+             (match check_pat pat tv env with
+              | <"ok" | env2> -> ce env2 lfns sigs body
+              | _ -> <"no" |>)
+         | _ -> <"no" |>)
+    | <"e_match" | <"e_leaf" |>, arms> ->
+        check_cond_arms ce env lfns sigs arms (<"none" |>)
+    | <"e_match" | scrut, arms> ->
+        (match ce env lfns sigs scrut with
+         | <"ok" | ts> -> check_match_arms ce env lfns sigs ts arms (<"none" |>)
+         | _ -> <"no" |>)
+    | <"e_app" | _, _> ->
+        (match collect_app expr with
+         | <"call" | fname, args> ->
+             (match kv_get fname lfns with
+              | <"some" | <"sig" | lptypes, rty>> ->
+                  if check_call_args ce env lfns sigs lptypes args then <"ok" | rty>
+                  else <"no" |>
+              | _ ->
+                  (match kv_get fname sigs with
+                   | <"some" | <"sig" | ptypes, rty>> ->
+                       if check_call_args ce env lfns sigs ptypes args then <"ok" | rty>
+                       else <"no" |>
+                   | _ ->
+                       (match kv_get fname std_map with
+                        | <"some" | "list_map"> ->
+                            (match args with
+                             | [<"e_var" | map_fn>; xs_e] ->
+                                 (match kv_get map_fn sigs with
+                                  | <"some" | <"sig" | [_], _>> ->
+                                      (match ce env lfns sigs xs_e with
+                                       | <"ok" | txs> -> if can_coerce txs #tree then <"ok" | #tree> else <"no" |>
+                                       | _ -> <"no" |>)
+                                  | _ -> <"no" |>)
+                             | _ -> <"no" |>)
+                        | <"some" | cname> ->
+                            (match std_fn_sig cname with
+                             | <"ok" | ptys, rty> ->
+                                 if check_call_types ce env lfns sigs ptys args then <"ok" | rty>
+                                 else <"no" |>
+                             | _ -> <"no" |>)
+                        | _ -> <"no" |>)))
+         | _ -> <"no" |>)
+    | _ -> <"no" |>
+  in
+  ce env0 lfns0 sigs0 expr0
+
+def extract_candidate_defs std_map items =
+  let rec go xs acc =
+    match xs with
+    | [] -> list_rev acc
+    | <"def" | name, exported, is_rec, params, body> :: rest ->
+        let arity = list_len params in
+        if arity >= 1 && arity <= 6 then
+          let ptypes = build_param_types_raw std_map params body in
+          go rest (<"cand" | name, exported, is_rec, ptypes, body> :: acc)
+        else go rest acc
+    | _ :: rest -> go rest acc
+  in
+  resolve_any_cands (go items [])
+
+def build_optimistic_sigs cands =
+  let rec go xs acc =
+    match xs with
+    | [] -> list_rev acc
+    | <"cand" | name, _, _, ptypes, _> :: rest ->
+        go rest (<name, <"sig" | ptypes, #tree>> :: acc)
+    | _ :: rest -> go rest acc
+  in
+  go cands []
+
+def refine_sigs_once consts std_map cands sigs =
+  let rec go xs acc dropped changed =
+    match xs with
+    | [] -> <list_rev acc, dropped, changed>
+    | <"cand" | name, _, _, ptypes, body> :: rest ->
+        (match kv_get name sigs with
+         | <"some" | <"sig" | _, old_rty>> ->
+             (match check_expr consts std_map ptypes [] sigs body with
+              | <"ok" | rty> ->
+                  let ch = changed || (rty != old_rty) in
+                  go rest (<name, <"sig" | ptypes, rty>> :: acc) dropped ch
+              | _ -> go rest acc true true)
+         | _ -> go rest acc dropped changed)
+    | _ :: rest -> go rest acc dropped changed
+  in
+  go cands [] false false
+
+def solve_eligible_sigs consts std_map cands =
+  let rec loop iters sigs =
+    if iters <= 0 then sigs
+    else
+      let <sigs2, dropped, changed> = refine_sigs_once consts std_map cands sigs in
+      if dropped then loop (iters - 1) sigs2
+      else if changed && iters > 2 then loop 1 sigs2
+      else sigs2
+  in
+  loop 4 (build_optimistic_sigs cands)
+
+-- ── 4. Exact Frame Slot Sizing ──────────────────────────────────────────────
+
+def max2 a b = if a >= b then a else b
+
+def rec pat_slot_count pat =
+  match pat with
+  | <"p_var" | _> -> 1
+  | <"p_stem" | p> -> 1 + pat_slot_count p
+  | <"p_fork" | a, b> -> 2 + pat_slot_count a + pat_slot_count b
+  | <"p_cons" | a, b> -> 2 + pat_slot_count a + pat_slot_count b
+  | <"p_list" | ps> ->
+      let rec go l = match l with | [] -> 0 | h :: t -> 2 + pat_slot_count h + go t in
+      go ps
+  | <"p_rose" | _, ps> ->
+      let rec go l = match l with | [] -> 0 | h :: t -> 2 + pat_slot_count h + go t in
+      2 + go ps
+  | _ -> 0
+
+def rec list_max_slots ems cur xs =
+  match xs with
+  | [] -> cur
+  | h :: t -> max2 (ems cur h) (list_max_slots ems cur t)
+
+def rec arms_max_slots ems cur arms =
+  match arms with
+  | [] -> cur
+  | <"arm" | pat, guard, body> :: rest ->
+      let c2 = cur + pat_slot_count pat in
+      let cg = match guard with | <g> -> ems c2 g | _ -> c2 in
+      let cb = ems c2 body in
+      max2 (max2 cg cb) (arms_max_slots ems cur rest)
+  | _ :: rest -> arms_max_slots ems cur rest
+
+def rec expr_max_slots cur expr =
+  match expr with
+  | <"e_neg" | e> -> expr_max_slots cur e
+  | <"e_not" | e> -> expr_max_slots cur e
+  | <"e_stem" | e> -> expr_max_slots cur e
+  | <"e_field" | e, _> -> expr_max_slots cur e
+  | <"e_fork" | a, b> -> max2 (expr_max_slots cur a) (expr_max_slots cur b)
+  | <"e_cons" | a, b> -> max2 (expr_max_slots cur a) (expr_max_slots cur b)
+  | <"e_binop" | _, a, b> -> max2 (expr_max_slots cur a) (expr_max_slots cur b)
+  | <"e_app" | f, a> -> max2 (expr_max_slots cur f) (expr_max_slots cur a)
+  | <"e_list" | xs> -> list_max_slots expr_max_slots cur xs
+  | <"e_rose" | _, xs> -> list_max_slots expr_max_slots cur xs
+  | <"e_prim" | _, args> -> list_max_slots expr_max_slots cur args
+  | <"e_record" | fields> ->
+      let rec go l m =
+        match l with | [] -> m | <_, v> :: t -> go t (max2 m (expr_max_slots cur v)) | _ :: t -> go t m
+      in
+      go fields cur
+  | <"e_let" | _, false, [], val, body> ->
+      max2 (expr_max_slots cur val) (expr_max_slots (cur + 1) body)
+  | <"e_let" | _, _, params, val, body> ->
+      let k = list_len params in
+      let after_val = expr_max_slots (cur + k) val in
+      expr_max_slots after_val body
+  | <"e_let_pat" | pat, val, body> ->
+      let after_pat = cur + 1 + pat_slot_count pat in
+      max2 (expr_max_slots cur val) (expr_max_slots after_pat body)
+  | <"e_match" | <"e_leaf" |>, arms> -> arms_max_slots expr_max_slots cur arms
+  | <"e_match" | scrut, arms> ->
+      max2 (expr_max_slots cur scrut) (arms_max_slots expr_max_slots (cur + 1) arms)
+  | _ -> cur
+
+-- ── 5. Embedded AOT Runtime Helpers (~280B x86-64) ──────────────────────────
+
+def emit_aot_rt_helpers = asm_pack_items [
+  -- rdi = bytes index, rcx = start, rsi = literal, rdx = positive common length.
+  -- Match _vm_alloc_bytes_subslice's clamp. A truncated slice can't equal
+  -- the full literal. Subtract before comparing so start + length can't wrap.
+  x_label "_aot_rt_slice_eq_lit";
+  x_cmp_ri rcx 0; x_jge "_aot_slice_start";
+  x_mov_imm64 rcx 0;
+  x_label "_aot_slice_start";
+  x_load_disp r8 r15 vm_off_b_len;
+  x_load_sib8 r9 r8 rdi;
+  x_sub_rr r9 rdx;
+  x_cmp_rr rcx r9; x_jg "_aot_slice_short";
+  x_load_disp r8 r15 vm_off_b_off;
+  x_load_sib8 rdi r8 rdi;
+  x_add_rr rdi rcx;
+  x_load_disp r8 r15 vm_off_b_buf;
+  x_add_rr rdi r8;
+  x_jmp "_memeq_bytes";
+  x_label "_aot_slice_short";
+  x_mov_imm64 rax 0; x_ret;
+
+  -- _aot_rt_is_leaf(rdi = h) -> rax = 1(leaf) | 0(non-leaf)
+  x_label "_aot_rt_is_leaf";
+  x_test_rr rdi rdi; x_jz "_aril_yes";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 rdi;
+  x_and_ri rax 3;
+  x_test_rr rax rax; x_jz "_aril_yes";
+  x_cmp_ri rax tag_ext; x_jnz "_aril_no";
+  x_call "_vm_materialize_one";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 rax;
+  x_and_ri rax 3;
+  x_test_rr rax rax; x_jz "_aril_yes";
+  x_label "_aril_no";
+  x_mov_imm64 rax 0; x_ret;
+  x_label "_aril_yes";
+  x_mov_imm64 rax 1; x_ret;
+
+  -- _aot_rt_unpack_stem(rdi = h) -> rax = child_h, rcx = 1(ok) | 0(err)
+  x_label "_aot_rt_unpack_stem";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 r9 r8 rdi;
+  x_mov_rr rcx r9; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_stem; x_jz "_arus_ok";
+  x_cmp_ri rcx tag_ext; x_jnz "_arus_no";
+  x_call "_vm_materialize_one";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 r9 r8 rax;
+  x_mov_rr rcx r9; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_stem; x_jnz "_arus_no";
+  x_label "_arus_ok";
+  x_mov_rr rax r9; x_shr_ri rax 2; x_and_ri rax mask30;
+  x_mov_imm64 rcx 1; x_ret;
+  x_label "_arus_no";
+  x_mov_imm64 rcx 0; x_ret;
+
+  -- _aot_rt_coerce_bool(rdi = h) -> rax = 0|1, rdx = 1(ok) | 0(err)
+  x_label "_aot_rt_coerce_bool";
+  x_test_rr rdi rdi; x_jz "_arcb_false";
+  x_cmp_ri rdi 1; x_jz "_arcb_true";
+  x_push rdi;
+  x_call "_aot_rt_is_leaf";
+  x_pop rdi;
+  x_test_rr rax rax; x_jnz "_arcb_false";
+  x_call "_aot_rt_unpack_stem";
+  x_test_rr rcx rcx; x_jz "_arcb_err";
+  x_mov_rr rdi rax;
+  x_call "_aot_rt_is_leaf";
+  x_test_rr rax rax; x_jnz "_arcb_true";
+  x_label "_arcb_err";
+  x_mov_imm64 rdx 0; x_ret;
+  x_label "_arcb_false";
+  x_mov_imm64 rax 0; x_mov_imm64 rdx 1; x_ret;
+  x_label "_arcb_true";
+  x_mov_imm64 rax 1; x_mov_imm64 rdx 1; x_ret;
+
+  -- _aot_rt_field_get(rdi = key_h, rsi = rec_h) -> rax = val_h (0 if missing)
+  x_label "_aot_rt_field_get";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_rr r12 rdi;                    -- key_h
+  x_mov_rr rbx rsi;                    -- cur
+  x_label "_arfg_loop";
+  x_mov_rr rdi rbx;
+  x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_arfg_miss";
+  x_mov_rr rbx rdx;                    -- tail
+  x_mov_rr rdi rax;                    -- entry
+  x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_arfg_loop";
+  x_mov_rr r13 rdx;                    -- val
+  x_mov_rr rdi rax; x_mov_rr rsi r12;
+  x_call "_jet_eq_fast";
+  x_test_rr rax rax; x_jz "_arfg_loop";
+  x_mov_rr rax r13;
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_arfg_miss";
+  x_mov_imm64 rax 0;
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _aot_rt_kv_set(rdi = key_h, rsi = val_h, rdx = kvs_h) -> rax = new_kvs_h | -2
+  x_label "_aot_rt_kv_set";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_mov_rr r12 rdi;                    -- key
+  x_mov_rr r13 rsi;                    -- val
+  x_mov_rr rbx rdx;                    -- cur
+  x_mov_imm64 r14 0;                   -- skipped count on stack
+  x_label "_arks_loop";
+  x_mov_rr rdi rbx;
+  x_call "_aot_rt_is_leaf";
+  x_test_rr rax rax; x_jnz "_arks_append";
+  x_mov_rr rdi rbx;
+  x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_arks_fb";
+  x_push rax;                          -- entry (temporarily on stack)
+  x_mov_rr rbx rdx;                    -- tail
+  x_mov_rr rdi rax;
+  x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_arks_skip";
+  x_mov_rr rdi rax; x_mov_rr rsi r12;
+  x_call "_jet_eq_fast";
+  x_test_rr rax rax; x_jz "_arks_skip";
+  -- Hit! Discard old entry on top of stack, replace with <key, val> :: tail
+  x_pop rax;
+  x_mov_rr rdi r12; x_mov_rr rsi r13;
+  x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_mov_rr rsi rbx;
+  x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_jmp "_arks_rebuild";
+  x_label "_arks_skip";
+  -- Keep entry on stack and increment r14
+  x_add_ri r14 1;
+  x_jmp "_arks_loop";
+  x_label "_arks_append";
+  x_mov_rr rdi r12; x_mov_rr rsi r13;
+  x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_mov_imm64 rsi 0;
+  x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_label "_arks_rebuild";
+  x_test_rr r14 r14; x_jz "_arks_done";
+  x_pop rdi;
+  x_mov_rr rsi rbx;
+  x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_sub_ri r14 1;
+  x_jmp "_arks_rebuild";
+  x_label "_arks_done";
+  x_mov_rr rax rbx;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_arks_fb";
+  x_shl_ri r14 3; x_add_rr rsp r14;
+  x_mov_imm64 rax (-2);
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _aot_rt_list_take(rdi = n_i64, rsi = xs_h) -> rax = res_h
+  x_label "_aot_rt_list_take";
+  x_cmp_ri rdi 0; x_jle "_arlt_empty";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_mov_rr r12 rdi;                    -- remaining n
+  x_mov_rr rbx rsi;                    -- cur
+  x_mov_imm64 r14 0;                   -- count pushed
+  x_label "_arlt_loop";
+  x_test_rr r12 r12; x_jz "_arlt_rebuild_init";
+  x_mov_rr rdi rbx;
+  x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_arlt_rebuild_init";
+  x_push rax;
+  x_mov_rr rbx rdx;
+  x_add_ri r14 1;
+  x_sub_ri r12 1;
+  x_jmp "_arlt_loop";
+  x_label "_arlt_rebuild_init";
+  x_mov_imm64 rbx 0;
+  x_label "_arlt_rebuild";
+  x_test_rr r14 r14; x_jz "_arlt_done";
+  x_pop rdi;
+  x_mov_rr rsi rbx;
+  x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_sub_ri r14 1;
+  x_jmp "_arlt_rebuild";
+  x_label "_arlt_done";
+  x_mov_rr rax rbx;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_arlt_empty";
+  x_mov_imm64 rax 0; x_ret;
+
+  -- _aot_rt_bytes_join(rdi = sep_h, rsi = xs_h) -> rax = res_h | -2
+  -- Frame [rsp+0]=sep_idx, [8]=sep_len, [16]=total_len, [24]=orig_xs, [32]=count, [40]=tmp
+  x_label "_aot_rt_bytes_join";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_sub_ri rsp 48;
+  x_store_disp rsp 24 rsi;             -- orig_xs
+  x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_arbj_fb";
+  x_store_disp rsp 0 rax;              -- sep_idx
+  x_load_disp r8 r15 vm_off_b_len;
+  x_load_sib8 rcx r8 rax;
+  x_store_disp rsp 8 rcx;              -- sep_len
+  x_mov_imm64 rax 0;
+  x_store_disp rsp 16 rax;             -- total_len
+  x_store_disp rsp 32 rax;             -- count
+  -- Pass 1: validate list and sum lengths
+  x_load_disp rbx rsp 24;
+  x_label "_arbj_p1";
+  x_mov_rr rdi rbx;
+  x_call "_aot_rt_is_leaf";
+  x_test_rr rax rax; x_jnz "_arbj_p1_done";
+  x_mov_rr rdi rbx;
+  x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_arbj_fb";
+  x_mov_rr rbx rdx;                    -- tail
+  x_mov_rr rdi rax;
+  x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_arbj_fb";
+  x_load_disp r8 r15 vm_off_b_len;
+  x_load_sib8 rcx r8 rax;              -- chunk len
+  x_load_disp r9 rsp 16;
+  x_add_rr r9 rcx;
+  x_load_disp r10 rsp 32;              -- count
+  x_test_rr r10 r10; x_jz "_arbj_p1_nosep";
+  x_load_disp r11 rsp 8;               -- sep_len
+  x_add_rr r9 r11;
+  x_label "_arbj_p1_nosep";
+  x_store_disp rsp 16 r9;
+  x_add_ri r10 1;
+  x_store_disp rsp 32 r10;
+  x_jmp "_arbj_p1";
+  x_label "_arbj_p1_done";
+  x_load_disp rax rsp 32;
+  x_test_rr rax rax; x_jz "_arbj_empty";
+  x_load_disp rdi rsp 16;
+  x_call "_vm_ensure_b_buf";
+  x_load_disp r12 r15 vm_off_b_buf_top; -- dst_start
+  x_mov_rr r14 r12;                     -- cur_dst
+  x_load_disp rbx rsp 24;               -- cur_xs
+  x_mov_imm64 r13 1;                    -- is_first
+  -- Pass 2: flat memcpy into b_buf
+  x_label "_arbj_p2";
+  x_mov_rr rdi rbx;
+  x_call "_aot_rt_is_leaf";
+  x_test_rr rax rax; x_jnz "_arbj_p2_done";
+  x_mov_rr rdi rbx;
+  x_call "_vm_unpack_pair";
+  x_mov_rr rbx rdx;
+  x_store_disp rsp 40 rax;              -- head
+  x_test_rr r13 r13; x_jnz "_arbj_p2_chunk";
+  x_load_disp rdx rsp 8;                -- sep_len
+  x_test_rr rdx rdx; x_jz "_arbj_p2_chunk";
+  x_load_disp rdi r15 vm_off_b_buf; x_add_rr rdi r14;
+  x_load_disp rax rsp 0;                -- sep_idx
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 rsi r8 rax;
+  x_load_disp r9 r15 vm_off_b_buf; x_add_rr rsi r9;
+  x_call "_memcpy_bytes";
+  x_load_disp rdx rsp 8;
+  x_add_rr r14 rdx;
+  x_label "_arbj_p2_chunk";
+  x_mov_imm64 r13 0;
+  x_load_disp rdi rsp 40;
+  x_call "_vm_coerce_bytes";            -- rax = chunk idx
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rdx r8 rax;
+  x_test_rr rdx rdx; x_jz "_arbj_p2";
+  x_store_disp rsp 40 rdx;              -- save chunk len
+  x_load_disp rdi r15 vm_off_b_buf; x_add_rr rdi r14;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 rsi r8 rax;
+  x_load_disp r9 r15 vm_off_b_buf; x_add_rr rsi r9;
+  x_call "_memcpy_bytes";
+  x_load_disp rdx rsp 40;
+  x_add_rr r14 rdx;
+  x_jmp "_arbj_p2";
+  x_label "_arbj_p2_done";
+  x_store_disp r15 vm_off_b_buf_top r14;
+  x_mov_rr rdi r12;
+  x_load_disp rsi rsp 16;
+  x_call "_vm_alloc_bytes_desc";
+  x_add_ri rsp 48;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_arbj_empty";
+  x_mov_imm64 rax 0;
+  x_add_ri rsp 48;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_arbj_fb";
+  x_mov_imm64 rax (-2);
+  x_add_ri rsp 48;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _aot_rt_field_get_lit(rdi = lit_ptr, rsi = lit_len, rdx = rec_h) -> rax = val_h
+  -- Zero key allocation, zero calls inside loop, 1-cycle length-first reject!
+  x_label "_aot_rt_field_get_lit";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_push rdx;                          -- [rsp] = orig_rec_h
+  x_mov_rr r12 rdi;                    -- lit_ptr
+  x_mov_rr r13 rsi;                    -- lit_len
+  x_mov_rr rbx rdx;                    -- cur
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_disp r9 r15 vm_off_b_len;
+  x_load_disp r10 r15 vm_off_b_off;
+  x_load_disp r11 r15 vm_off_b_buf;
+  x_label "_fgl_loop";
+  x_test_rr rbx rbx; x_jz "_fgl_miss";
+  x_load_sib8 rax r8 rbx;
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_fork; x_jnz "_fgl_slow";
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30; -- entry_h
+  x_shr_ri rax 32; x_mov_rr rbx rax;                      -- tail_h
+  x_load_sib8 rdx r8 rdi;
+  x_mov_rr rcx rdx; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_fork; x_jnz "_fgl_slow";
+  x_mov_rr rdi rdx; x_shr_ri rdi 2; x_and_ri rdi mask30; -- key_h
+  x_shr_ri rdx 32; x_mov_rr r14 rdx;                      -- val_h
+  x_load_sib8 rax r8 rdi;
+  x_mov_rr rcx rax; x_and_ri rcx 31;
+  x_cmp_ri rcx 11; x_jnz "_fgl_slow";                     -- ext_bytes?
+  x_shr_ri rax 5;                                         -- b_idx
+  x_load_sib8 rcx r9 rax;                                 -- b_len[b_idx]
+  x_cmp_rr rcx r13; x_jnz "_fgl_loop";
+  x_load_sib8 rcx r10 rax;                                -- b_off[b_idx]
+  x_mov_rr rsi r11; x_add_rr rsi rcx;                     -- key_bytes_ptr
+  x_mov_imm64 rcx 0;
+  x_label "_fgl_cmp";
+  x_cmp_rr rcx r13; x_jge "_fgl_hit";
+  x_load_u8_sib1 rax r12 rcx;
+  x_load_u8_sib1 rdx rsi rcx;
+  x_cmp_rr rax rdx; x_jnz "_fgl_loop";
+  x_add_ri rcx 1;
+  x_jmp "_fgl_cmp";
+  x_label "_fgl_hit";
+  x_mov_rr rax r14;
+  x_add_ri rsp 8;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_fgl_miss";
+  x_mov_imm64 rax 0;
+  x_add_ri rsp 8;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_fgl_slow";
+  x_mov_rr rdi r12; x_mov_rr rsi r13;
+  x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdi rax; x_pop rsi;
+  x_call "_aot_rt_field_get";
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _aot_rt_kv_set_lit(rdi = lit_ptr, rsi = lit_len, rdx = val_h, rcx = kvs_h) -> rax = new_kvs_h | -2
+  -- Zero key alloc on update + inline length-first scan + batched bump-alloc fork rebuild!
+  x_label "_aot_rt_kv_set_lit";
+  x_push rbp; x_mov_rr rbp rsp;
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_sub_ri rsp 32;
+  x_store_disp rbp (-40) rdi;          -- lit_ptr
+  x_store_disp rbp (-48) rsi;          -- lit_len
+  x_store_disp rbp (-56) rdx;          -- val_h
+  x_store_disp rbp (-64) rcx;          -- orig_kvs_h
+  x_mov_rr r12 rdi;                    -- lit_ptr
+  x_mov_rr r13 rsi;                    -- lit_len
+  x_mov_rr rbx rcx;                    -- cur
+  x_mov_imm64 r14 0;                   -- skipped count
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_disp r9 r15 vm_off_b_len;
+  x_load_disp r11 r15 vm_off_b_buf;
+  x_label "_ksl_loop";
+  x_test_rr rbx rbx; x_jz "_ksl_append";
+  x_load_sib8 rax r8 rbx;
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_fork; x_jnz "_ksl_slow";
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30; -- entry_h
+  x_load_sib8 rax r8 rdi;
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_fork; x_jnz "_ksl_slow";
+  x_mov_rr rsi rax; x_shr_ri rsi 2; x_and_ri rsi mask30; -- key_h (preserved!)
+  x_load_sib8 rax r8 rsi;
+  x_mov_rr rcx rax; x_and_ri rcx 31;
+  x_cmp_ri rcx 11; x_jnz "_ksl_slow";                     -- ext_bytes?
+  x_shr_ri rax 5;                                         -- b_idx
+  x_load_sib8 rcx r9 rax;
+  x_cmp_rr rcx r13; x_jnz "_ksl_skip";
+  x_load_disp r10 r15 vm_off_b_off;
+  x_load_sib8 r10 r10 rax;
+  x_mov_rr rax r11; x_add_rr rax r10;                     -- key_bytes_ptr
+  x_mov_imm64 rcx 0;
+  x_label "_ksl_cmp";
+  x_cmp_rr rcx r13; x_jge "_ksl_hit";
+  x_load_u8_sib1 rdi r12 rcx;
+  x_load_u8_sib1 r10 rax rcx;
+  x_cmp_rr rdi r10; x_jnz "_ksl_skip";
+  x_add_ri rcx 1;
+  x_jmp "_ksl_cmp";
+  x_label "_ksl_skip";
+  x_load_sib8 rax r8 rbx;
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30; -- entry_h
+  x_shr_ri rax 32; x_mov_rr rbx rax;                      -- tail_h
+  x_push rdi;
+  x_add_ri r14 1;
+  x_jmp "_ksl_loop";
+  x_label "_ksl_hit";
+  -- Fast no-op check: if old_val_h == new_val_h (or both are ext_int with identical i64),
+  -- return orig_kvs_h directly with ZERO node allocations (100% intensionally identical)!
+  x_load_sib8 rax r8 rbx;
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30; -- entry_h
+  x_shr_ri rax 32; x_mov_rr rdx rax;                      -- tail_h
+  x_load_sib8 rax r8 rdi; x_shr_ri rax 32;                -- old_val_h
+  x_load_disp rcx rbp (-56);                              -- new_val_h
+  x_cmp_rr rax rcx; x_jz "_ksl_noop";
+  x_load_sib8 r10 r8 rax; x_mov_rr rdi r10; x_and_ri rdi 31;
+  x_cmp_ri rdi 7; x_jnz "_ksl_do_alloc";
+  x_load_sib8 rax r8 rcx; x_mov_rr rdi rax; x_and_ri rdi 31;
+  x_cmp_ri rdi 7; x_jnz "_ksl_do_alloc";
+  x_shr_ri r10 5; x_shr_ri rax 5;
+  x_load_disp rdi r15 vm_off_ints;
+  x_load_sib8 r10 rdi r10;
+  x_load_sib8 rax rdi rax;
+  x_cmp_rr r10 rax; x_jz "_ksl_noop";
+  x_jmp "_ksl_do_alloc";
+  x_label "_ksl_noop";
+  x_load_disp rax rbp (-64);           -- orig_kvs_h
+  x_mov_rr rsp rbp; x_sub_ri rsp 32;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_pop rbp; x_ret;
+  x_label "_ksl_do_alloc";
+  -- Reuse existing key_h (rsi)! Batched bump-allocate (r14 + 2) fork nodes directly into vm->nodes!
+  x_mov_rr rcx r14; x_add_ri rcx 2;
+  x_load_disp r10 r15 vm_off_top;
+  x_mov_rr rax r10; x_add_rr rax rcx;
+  x_load_disp rdi r15 vm_off_cap;
+  x_cmp_rr rax rdi; x_jg "_ksl_hit_slow";
+  -- Node 0: pair_h = Fork(key_h, val_h)
+  x_mov_rr rdi rsi; x_shl_ri rdi 2;
+  x_load_disp rcx rbp (-56); x_shl_ri rcx 32;
+  x_or_rr rdi rcx; x_or_ri rdi tag_fork;
+  x_store_sib8 r8 r10 rdi;
+  x_mov_rr rax r10; x_add_ri r10 1;
+  -- Node 1: acc = Fork(pair_h, tail_h)
+  x_mov_rr rdi rax; x_shl_ri rdi 2;
+  x_mov_rr rcx rdx; x_shl_ri rcx 32;
+  x_or_rr rdi rcx; x_or_ri rdi tag_fork;
+  x_store_sib8 r8 r10 rdi;
+  x_mov_rr rbx r10; x_add_ri r10 1;
+  x_label "_ksl_fast_reb";
+  x_test_rr r14 r14; x_jz "_ksl_fast_done";
+  x_pop rdi;
+  x_shl_ri rdi 2;
+  x_mov_rr rcx rbx; x_shl_ri rcx 32;
+  x_or_rr rdi rcx; x_or_ri rdi tag_fork;
+  x_store_sib8 r8 r10 rdi;
+  x_mov_rr rbx r10; x_add_ri r10 1;
+  x_sub_ri r14 1;
+  x_jmp "_ksl_fast_reb";
+  x_label "_ksl_fast_done";
+  x_store_disp r15 vm_off_top r10;
+  x_mov_rr rax rbx;
+  x_mov_rr rsp rbp; x_sub_ri rsp 32;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_pop rbp; x_ret;
+  x_label "_ksl_hit_slow";
+  x_mov_rr rbx rdx;                    -- tail_h
+  x_mov_rr rdi rsi;                    -- key_h
+  x_load_disp rsi rbp (-56);           -- val_h
+  x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_mov_rr rsi rbx;
+  x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_jmp "_ksl_reb_slow";
+  x_label "_ksl_append";
+  x_load_disp rdi rbp (-40); x_load_disp rsi rbp (-48);
+  x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdi rax; x_load_disp rsi rbp (-56);
+  x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_mov_imm64 rsi 0;
+  x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_label "_ksl_reb_slow";
+  x_test_rr r14 r14; x_jz "_ksl_slow_done";
+  x_pop rdi; x_mov_rr rsi rbx;
+  x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_sub_ri r14 1;
+  x_jmp "_ksl_reb_slow";
+  x_label "_ksl_slow_done";
+  x_mov_rr rax rbx;
+  x_mov_rr rsp rbp; x_sub_ri rsp 32;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_pop rbp; x_ret;
+  x_label "_ksl_slow";
+  x_mov_rr rsp rbp; x_sub_ri rsp 64;
+  x_load_disp rdi rbp (-40); x_load_disp rsi rbp (-48);
+  x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdi rax;
+  x_load_disp rsi rbp (-56);
+  x_load_disp rdx rbp (-64);
+  x_call "_aot_rt_kv_set";
+  x_mov_rr rsp rbp; x_sub_ri rsp 32;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_pop rbp; x_ret
+]
+
+-- ── 6. Balanced Binary-Search Decision Tree Helpers for Integer `match` ─────
+
+def rec merge_int_arms a b =
+  match <a, b> with
+  | <[], _> -> b
+  | <_, []> -> a
+  | <<va, la> :: ta, <vb, lb> :: tb> ->
+      if va <= vb then <va, la> :: merge_int_arms ta b
+      else <vb, lb> :: merge_int_arms a tb
+  | _ -> a
+
+def rec split_half xs a b =
+  match xs with
+  | [] -> <a, b>
+  | [x] -> <x :: a, b>
+  | x :: y :: rest -> split_half rest (x :: a) (y :: b)
+
+def rec sort_int_arms xs =
+  match xs with
+  | [] -> []
+  | [x] -> [x]
+  | _ ->
+      let <a, b> = split_half xs [] [] in
+      merge_int_arms (sort_int_arms a) (sort_int_arms b)
+
+def split_at_n xs n =
+  let rec go l k acc =
+    match l with
+    | [] -> <list_rev acc, []>
+    | h :: t ->
+        if k <= 0 then <list_rev acc, l>
+        else go t (k - 1) (h :: acc)
+  in
+  go xs n []
+
+-- Extract leading contiguous run of unguarded distinct p_num arms
+def split_int_switch_arms arms =
+  let rec go xs seen acc =
+    match xs with
+    | <"arm" | <"p_num" | n>, <>, body> :: rest ->
+        (match imap_get seen (if n >= 0 then n * 2 else (0 - n) * 2 + 1) with
+         | <"some" | _> -> <list_rev acc, xs>
+         | _ ->
+             let k = if n >= 0 then n * 2 else (0 - n) * 2 + 1 in
+             go rest (imap_set seen k 1) (<n, body> :: acc))
+    | _ -> <list_rev acc, xs>
+  in
+  go arms <> []
+
+-- ── 7. Native x86-64 Code Generator ─────────────────────────────────────────
+-- Internal `_aot_fn_<id>`:
+--   Inputs:  r15 = vm*, args in rdi, rsi, rdx, rcx, r8, r9
+--   Outputs: rax = result (in declared return rep), rdx = 0 (ok) | 1 (fallback)
+--   Frame:   [rbp - 8] = saved rbx, [rbp - 16] = saved r12 (fuel)
+--            slot k (k >= 0) lives at [rbp - (24 + k * 8)]
+
+def slot_disp k = 0 - (24 + k * 8)
+
+def arg_reg i =
+  match i with
+  | 0 -> rdi
+  | 1 -> rsi
+  | 2 -> rdx
+  | 3 -> rcx
+  | 4 -> r8
+  | _ -> r9
+
+def rev_prepend xs acc =
+  let rec go l a =
+    match l with
+    | [] -> a
+    | h :: t -> go t (h :: a)
+  in
+  go xs acc
+
+def emit_coerce from_ty to_ty fb_lbl acc =
+  cond
+  | from_ty == to_ty -> acc
+  | to_ty == #tree ->
+      (cond
+       | from_ty == #int ->
+           rev_prepend [x_mov_rr rdi rax; x_call "_vm_alloc_int"] acc
+       | from_ty == #bool ->
+           -- 0 = Leaf (false), 1 = Stem(Leaf) (true)
+           acc
+       | from_ty == #bytes ->
+           rev_prepend [x_shl_ri rax 5; x_or_ri rax 11; x_mov_rr rdi rax; x_call "_vm_alloc_node_raw"] acc
+       | _ -> acc)
+  | from_ty == #tree ->
+      (cond
+       | to_ty == #int ->
+           rev_prepend [x_mov_rr rdi rax; x_call "_vm_coerce_int64"; x_test_rr rdx rdx; x_jz fb_lbl] acc
+       | to_ty == #bytes ->
+           rev_prepend [x_mov_rr rdi rax; x_call "_vm_coerce_bytes"; x_test_rr rdx rdx; x_jz fb_lbl] acc
+       | to_ty == #bool ->
+           rev_prepend [x_mov_rr rdi rax; x_call "_aot_rt_coerce_bool"; x_test_rr rdx rdx; x_jz fb_lbl] acc
+       | _ -> acc)
+  | _ -> x_jmp fb_lbl :: acc
+
+def emit_lit_handle lit_tbl s acc =
+  let n = bytes_len s in
+  if n == 0 then x_mov_imm64 rax 0 :: acc
+  else
+    let id = match kv_get s lit_tbl with | <"some" | i> -> i | _ -> 0 in
+    let lbl = "_aot_lit_" ++ int_to_bytes id in
+    rev_prepend [x_mov_abs64 rdi lbl; x_mov_imm64 rsi n; x_call "_vm_alloc_bytes_copy"] acc
+
+def emit_binop_op cur_id fb_lbl op acc lid =
+  cond
+  | op == "+"  -> <x_add_rr rax rcx :: acc, lid>
+  | op == "-"  -> <x_sub_rr rax rcx :: acc, lid>
+  | op == "*"  -> <x_imul_rr rax rcx :: acc, lid>
+  | op == "==" -> <rev_prepend [x_cmp_rr rax rcx; x_setcc_rax 148] acc, lid>
+  | op == "!=" -> <rev_prepend [x_cmp_rr rax rcx; x_setcc_rax 149] acc, lid>
+  | op == "<"  -> <rev_prepend [x_cmp_rr rax rcx; x_setcc_rax 156] acc, lid>
+  | op == ">=" -> <rev_prepend [x_cmp_rr rax rcx; x_setcc_rax 157] acc, lid>
+  | op == "<=" -> <rev_prepend [x_cmp_rr rax rcx; x_setcc_rax 158] acc, lid>
+  | op == ">"  -> <rev_prepend [x_cmp_rr rax rcx; x_setcc_rax 159] acc, lid>
+  | op == "/" ->
+      let do_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes lid in
+      let done_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (lid + 1) in
+      <rev_prepend [
+        x_test_rr rcx rcx; x_jz fb_lbl;
+        x_cmp_ri rcx (-1); x_jnz do_lbl;
+        x_neg_r rax; x_jmp done_lbl;
+        x_label do_lbl;
+        x_cqo; x_idiv_r rcx;
+        x_label done_lbl
+      ] acc, lid + 2>
+  | op == "%" ->
+      let do_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes lid in
+      let done_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (lid + 1) in
+      <rev_prepend [
+        x_test_rr rcx rcx; x_jz fb_lbl;
+        x_cmp_ri rcx (-1); x_jnz do_lbl;
+        x_mov_imm64 rax 0; x_jmp done_lbl;
+        x_label do_lbl;
+        x_cqo; x_idiv_r rcx; x_mov_rr rax rdx;
+        x_label done_lbl
+      ] acc, lid + 2>
+  | _ -> <x_jmp fb_lbl :: acc, lid>
+
+-- Emit pattern matching against value at `scrut_slot` (of rep `scrut_ty`).
+-- On mismatch, jumps to `fail_lbl`.
+-- Returns `<env2, next_slot2, acc2, lid2>`.
+def rec emit_pat lit_tbl fb_lbl pat scrut_slot scrut_ty env next_slot fail_lbl acc lid =
+  match pat with
+  | <"p_wild" |> -> <env, next_slot, acc, lid>
+  | <"p_var" | v> ->
+      let a1 = rev_prepend [
+        x_load_disp rax rbp (slot_disp scrut_slot);
+        x_store_disp rbp (slot_disp next_slot) rax
+      ] acc in
+      <map_put v (<next_slot, scrut_ty>) env, next_slot + 1, a1, lid>
+  | <"p_num" | n> ->
+      if scrut_ty == #int then
+        let a1 = rev_prepend [
+          x_load_disp rax rbp (slot_disp scrut_slot);
+          x_mov_imm64 rcx n;
+          x_cmp_rr rax rcx; x_jnz fail_lbl
+        ] acc in
+        <env, next_slot, a1, lid>
+      else
+        let a1 = rev_prepend [
+          x_load_disp rdi rbp (slot_disp scrut_slot);
+          x_call "_vm_coerce_int64";
+          x_test_rr rdx rdx; x_jz fail_lbl;
+          x_mov_imm64 rcx n;
+          x_cmp_rr rax rcx; x_jnz fail_lbl
+        ] acc in
+        <env, next_slot, a1, lid>
+  | <"p_bool" | true> ->
+      if scrut_ty == #bool then
+        let a1 = rev_prepend [
+          x_load_disp rax rbp (slot_disp scrut_slot);
+          x_test_rr rax rax; x_jz fail_lbl
+        ] acc in
+        <env, next_slot, a1, lid>
+      else
+        let a1 = rev_prepend [
+          x_load_disp rdi rbp (slot_disp scrut_slot);
+          x_call "_aot_rt_coerce_bool";
+          x_test_rr rdx rdx; x_jz fail_lbl;
+          x_test_rr rax rax; x_jz fail_lbl
+        ] acc in
+        <env, next_slot, a1, lid>
+  | <"p_bool" | false> ->
+      if scrut_ty == #bool then
+        let a1 = rev_prepend [
+          x_load_disp rax rbp (slot_disp scrut_slot);
+          x_test_rr rax rax; x_jnz fail_lbl
+        ] acc in
+        <env, next_slot, a1, lid>
+      else
+        let a1 = rev_prepend [
+          x_load_disp rdi rbp (slot_disp scrut_slot);
+          x_call "_aot_rt_is_leaf";
+          x_test_rr rax rax; x_jz fail_lbl
+        ] acc in
+        <env, next_slot, a1, lid>
+  | <"p_leaf" |> ->
+      let a1 = rev_prepend [
+        x_load_disp rdi rbp (slot_disp scrut_slot);
+        x_call "_aot_rt_is_leaf";
+        x_test_rr rax rax; x_jz fail_lbl
+      ] acc in
+      <env, next_slot, a1, lid>
+  | <"p_str" | s> ->
+      let a0 = x_load_disp rax rbp (slot_disp scrut_slot) :: acc in
+      let a1 = emit_coerce scrut_ty #tree fb_lbl a0 in
+      if bytes_len s == 0 then
+        let a2 = rev_prepend [x_mov_rr rdi rax; x_call "_aot_rt_is_leaf"; x_test_rr rax rax; x_jz fail_lbl] a1 in
+        <env, next_slot, a2, lid>
+      else
+        let a2 = x_push rax :: a1 in
+        let a3 = emit_lit_handle lit_tbl s a2 in
+        let a4 = rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_jet_eq_fast"; x_test_rr rax rax; x_jz fail_lbl] a3 in
+        <env, next_slot, a4, lid>
+  | <"p_kw" | s> ->
+      emit_pat lit_tbl fb_lbl (<"p_str" | s>) scrut_slot scrut_ty env next_slot fail_lbl acc lid
+  | <"p_stem" | p> ->
+      let child_slot = next_slot in
+      let a1 = rev_prepend [
+        x_load_disp rdi rbp (slot_disp scrut_slot);
+        x_call "_aot_rt_unpack_stem";
+        x_test_rr rcx rcx; x_jz fail_lbl;
+        x_store_disp rbp (slot_disp child_slot) rax
+      ] acc in
+      emit_pat lit_tbl fb_lbl p child_slot #tree env (next_slot + 1) fail_lbl a1 lid
+  | <"p_fork" | pa, pb> ->
+      let sa = next_slot in
+      let sb = next_slot + 1 in
+      let a1 = rev_prepend [
+        x_load_disp rdi rbp (slot_disp scrut_slot);
+        x_call "_vm_unpack_pair";
+        x_test_rr rcx rcx; x_jz fail_lbl;
+        x_store_disp rbp (slot_disp sa) rax;
+        x_store_disp rbp (slot_disp sb) rdx
+      ] acc in
+      let <e1, ns1, a2, l1> = emit_pat lit_tbl fb_lbl pa sa #tree env (next_slot + 2) fail_lbl a1 lid in
+      emit_pat lit_tbl fb_lbl pb sb #tree e1 ns1 fail_lbl a2 l1
+  | <"p_cons" | pa, pb> ->
+      emit_pat lit_tbl fb_lbl (<"p_fork" | pa, pb>) scrut_slot scrut_ty env next_slot fail_lbl acc lid
+  | <"p_list" | ps> ->
+      let rec fold_list l =
+        match l with
+        | [] -> <"p_leaf" |>
+        | h :: t -> <"p_fork" | h, fold_list t>
+      in
+      emit_pat lit_tbl fb_lbl (fold_list ps) scrut_slot scrut_ty env next_slot fail_lbl acc lid
+  | <"p_rose" | tag, ps> ->
+      let rec fold_list l =
+        match l with
+        | [] -> <"p_leaf" |>
+        | h :: t -> <"p_fork" | h, fold_list t>
+      in
+      let p_desug = <"p_fork" | <"p_str" | tag>, fold_list ps> in
+      emit_pat lit_tbl fb_lbl p_desug scrut_slot scrut_ty env next_slot fail_lbl acc lid
+  | _ -> <env, next_slot, x_jmp fail_lbl :: acc, lid>
+
+def is_irrefutable_pat pat =
+  match pat with
+  | <"p_wild" |> -> true
+  | <"p_var" | _> -> true
+  | _ -> false
+
+-- A direct comparison is the slice's sole consumer. No handle escapes and
+-- the base may be shared. Respect the same name resolution as emit_call.
+def local_slice_args ctx env lfns lhs =
+  let <_, _, _, _, sigs, std_map, _, _, _, _> = ctx in
+  match lhs with
+  | <"e_prim" | "bytes.slice", args> -> args
+  | <"e_app" | _, _> ->
+      (match collect_app lhs with
+       | <"call" | name, args> when kv_get name std_map == <"some" | "bytes_slice">
+           && kv_get name env == <"none" |> && kv_get name lfns == <"none" |>
+           && kv_get name sigs == <"none" |> -> args
+       | _ -> [])
+  | _ -> []
+
+def local_slice_test ctx env lfns lhs rhs =
+  let <_, _, _, _, _, _, lits, _, _, _> = ctx in
+  match rhs with
+  | <"e_str" | lit> ->
+      (match local_slice_args ctx env lfns lhs with
+       | [<"e_var" | base>; off; <"e_num" | n>] when n > 0 && n == bytes_len lit ->
+           (match kv_get lit lits with
+            | <"some" | id> -> <"slice_test" | base, off, n, id>
+            | _ -> <>)
+       | _ -> <>)
+  | _ -> <>
+
+def emit_slice_test emit_e ctx env lfns next_slot op base off n id acc lid =
+  let <_, _, _, _, _, _, _, _, fb, _> = ctx in
+  let <a, l, t> = emit_e ctx env lfns next_slot false (<"e_var" | base>) acc lid in
+  let saved = x_push rax :: emit_coerce t #bytes fb a in
+  let <b, l2, u> = emit_e ctx env lfns next_slot false off saved l in
+  let code = rev_prepend [
+    x_mov_rr rcx rax; x_pop rdi;
+    x_mov_abs64 rsi ("_aot_lit_" ++ int_to_bytes id); x_mov_imm64 rdx n;
+    x_call "_aot_rt_slice_eq_lit"
+  ] (emit_coerce u #int fb b) in
+  <(if op == "!=" then x_xor_ri rax 1 :: code else code), l2, #bool>
+
+def emit_binop emit_e ctx env lfns next_slot op lhs rhs acc lid =
+  let <_, cur_id, _, _, _, _, _, _, fb_lbl, _> = ctx in
+  cond
+  | op == "&&" ->
+      let done_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes lid in
+      let <a1, l1, t1> = emit_e ctx env lfns next_slot false lhs acc (lid + 1) in
+      let a1c = emit_coerce t1 #bool fb_lbl a1 in
+      let a2 = rev_prepend [x_test_rr rax rax; x_jz done_lbl] a1c in
+      let <a3, l2, t2> = emit_e ctx env lfns next_slot false rhs a2 l1 in
+      let a3c = emit_coerce t2 #bool fb_lbl a3 in
+      <x_label done_lbl :: a3c, l2, #bool>
+  | op == "||" ->
+      let done_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes lid in
+      let <a1, l1, t1> = emit_e ctx env lfns next_slot false lhs acc (lid + 1) in
+      let a1c = emit_coerce t1 #bool fb_lbl a1 in
+      let a2 = rev_prepend [x_test_rr rax rax; x_jnz done_lbl] a1c in
+      let <a3, l2, t2> = emit_e ctx env lfns next_slot false rhs a2 l1 in
+      let a3c = emit_coerce t2 #bool fb_lbl a3 in
+      <x_label done_lbl :: a3c, l2, #bool>
+  | op == "++" ->
+      let <a1, l1, t1> = emit_e ctx env lfns next_slot false lhs acc lid in
+      let a1b = emit_coerce t1 #bytes fb_lbl a1 in
+      let a2 = x_push rax :: a1b in
+      let <a3, l2, t2> = emit_e ctx env lfns next_slot false rhs a2 l1 in
+      let a3b = emit_coerce t2 #bytes fb_lbl a3 in
+      let a4 = rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_vm_alloc_bytes_concat"] a3b in
+      <a4, l2, #tree>
+  | op == "==" || op == "!=" ->
+      let <a1, l1, t1> = emit_e ctx env lfns next_slot false lhs acc lid in
+      let a2 = x_push rax :: a1 in
+      let <a3, l2, t2> = emit_e ctx env lfns next_slot false rhs a2 l1 in
+      if (t1 == #int && t2 == #int) || (t1 == #bool && t2 == #bool) then
+        let a4 = rev_prepend [x_mov_rr rcx rax; x_pop rax] a3 in
+        let <a5, l3> = emit_binop_op cur_id fb_lbl op a4 l2 in
+        <a5, l3, #bool>
+      else
+        -- Coerce both to #tree and call _jet_eq_fast!
+        let a3t = emit_coerce t2 #tree fb_lbl a3 in
+        let a4 = rev_prepend [x_mov_rr rcx rax; x_pop rax; x_push rcx] a3t in
+        let a4t = emit_coerce t1 #tree fb_lbl a4 in
+        let a5 = rev_prepend [x_mov_rr rdi rax; x_pop rsi; x_call "_jet_eq_fast"] a4t in
+        let a6 = if op == "!=" then x_xor_ri rax 1 :: a5 else a5 in
+        <a6, l2, #bool>
+  | _ ->
+      let <a1, l1, t1> = emit_e ctx env lfns next_slot false lhs acc lid in
+      let a1i = emit_coerce t1 #int fb_lbl a1 in
+      let a2 = x_push rax :: a1i in
+      let <a3, l2, t2> = emit_e ctx env lfns next_slot false rhs a2 l1 in
+      let a3i = emit_coerce t2 #int fb_lbl a3 in
+      let a4 = rev_prepend [x_mov_rr rcx rax; x_pop rax] a3i in
+      let <a5, l3> = emit_binop_op cur_id fb_lbl op a4 l2 in
+      let rty = if is_int_cmp_op op then #bool else #int in
+      <a5, l3, rty>
+
+def emit_prim emit_e ctx env lfns next_slot pname args acc lid =
+  let <_, cur_id, _, _, _, _, _, _, fb_lbl, _> = ctx in
+  cond
+  | pname == "int.bnot" ->
+      (match args with
+       | [a] ->
+           let <a1, l1, t1> = emit_e ctx env lfns next_slot false a acc lid in
+           let a1i = emit_coerce t1 #int fb_lbl a1 in
+           <x_not_r rax :: a1i, l1, #int>
+       | _ -> <x_jmp fb_lbl :: acc, lid, #int>)
+  | pname == "int.to_bytes" ->
+      (match args with
+       | [a] ->
+           let <a1, l1, t1> = emit_e ctx env lfns next_slot false a acc lid in
+           let a1t = emit_coerce t1 #tree fb_lbl a1 in
+           <rev_prepend [x_mov_rr rdi rax; x_call "_prim_int_to_bytes"; x_cmp_ri rax 0; x_jl fb_lbl] a1t, l1, #tree>
+       | _ -> <x_jmp fb_lbl :: acc, lid, #tree>)
+  | pname == "bytes.to_int" ->
+      (match args with
+       | [a] ->
+           let <a1, l1, t1> = emit_e ctx env lfns next_slot false a acc lid in
+           let a1t = emit_coerce t1 #tree fb_lbl a1 in
+           <rev_prepend [x_mov_rr rdi rax; x_call "_prim_bytes_to_int"; x_cmp_ri rax 0; x_jl fb_lbl] a1t, l1, #tree>
+       | _ -> <x_jmp fb_lbl :: acc, lid, #tree>)
+  | pname == "tree.size" ->
+      (match args with
+       | [a] ->
+           let <a1, l1, t1> = emit_e ctx env lfns next_slot false a acc lid in
+           let a1t = emit_coerce t1 #tree fb_lbl a1 in
+           <rev_prepend [x_mov_rr rdi rax; x_call "_vm_tree_size"] a1t, l1, #int>
+       | _ -> <x_jmp fb_lbl :: acc, lid, #int>)
+  | pname == "bytes.len" ->
+      (match args with
+       | [s] ->
+           let <a1, l1, t1> = emit_e ctx env lfns next_slot false s acc lid in
+           let a1b = emit_coerce t1 #bytes fb_lbl a1 in
+           <rev_prepend [x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rax r8 rax] a1b, l1, #int>
+       | _ -> <x_jmp fb_lbl :: acc, lid, #int>)
+  | pname == "bytes.at" ->
+      (match args with
+       | [s; idx] ->
+           let <a1, l1, t1> = emit_e ctx env lfns next_slot false s acc lid in
+           let a1b = emit_coerce t1 #bytes fb_lbl a1 in
+           let a2 = x_push rax :: a1b in
+           let <a3, l2, t2> = emit_e ctx env lfns next_slot false idx a2 l1 in
+           let a3i = emit_coerce t2 #int fb_lbl a3 in
+           <rev_prepend [
+             x_mov_rr rcx rax; x_pop rax;
+             x_cmp_ri rcx 0; x_jl fb_lbl;
+             x_load_disp r8 r15 vm_off_b_len;
+             x_load_sib8 r9 r8 rax;
+             x_cmp_rr rcx r9; x_jge fb_lbl;
+             x_load_disp r8 r15 vm_off_b_off;
+             x_load_sib8 r9 r8 rax;
+             x_add_rr r9 rcx;
+             x_load_disp r8 r15 vm_off_b_buf;
+             x_load_u8_sib1 rax r8 r9
+           ] a3i, l2, #int>
+       | _ -> <x_jmp fb_lbl :: acc, lid, #int>)
+  | pname == "bytes.slice" ->
+      (match args with
+       | [s; off; ln] ->
+           let <_, cur_id2, _, _, _, _, lit_tbl2, consts2, _, _> = ctx in
+           let static_str =
+             match s with
+             | <"e_str" | lit_s> -> if bytes_len lit_s > 0 then <"some" | lit_s> else <"none" |>
+             | <"e_app" | <"e_var" | fn_s>, _> ->
+                 (match kv_get fn_s consts2 with
+                  | <"some" | <"c_strfn" | lit_s>> -> <"some" | lit_s>
+                  | _ -> <"none" |>)
+             | _ -> <"none" |>
+           in
+           (match static_str with
+            | <"some" | lit_s> ->
+                -- Zero-copy slice directly from static .rodata literal (allocates only `len` bytes!)
+                let slen = bytes_len lit_s in
+                let slit_id = match kv_get lit_s lit_tbl2 with | <"some" | i> -> i | _ -> 0 in
+                let slit_lbl = "_aot_lit_" ++ int_to_bytes slit_id in
+                let <a1, l1, t1> = emit_e ctx env lfns next_slot false off acc lid in
+                let a1i = emit_coerce t1 #int fb_lbl a1 in
+                let a2 = x_push rax :: a1i in
+                let <a3, l2, t2> = emit_e ctx env lfns next_slot false ln a2 l1 in
+                let a3i = emit_coerce t2 #int fb_lbl a3 in
+                let l_s0 = "_al_" ++ int_to_bytes cur_id2 ++ "_" ++ int_to_bytes l2 in
+                let l_s1 = "_al_" ++ int_to_bytes cur_id2 ++ "_" ++ int_to_bytes (l2 + 1) in
+                let l_l0 = "_al_" ++ int_to_bytes cur_id2 ++ "_" ++ int_to_bytes (l2 + 2) in
+                let l_l1 = "_al_" ++ int_to_bytes cur_id2 ++ "_" ++ int_to_bytes (l2 + 3) in
+                <rev_prepend [
+                  x_mov_rr rsi rax; x_pop rdi; -- rdi = off, rsi = len
+                  x_cmp_ri rdi 0; x_jge l_s0; x_mov_imm64 rdi 0; x_label l_s0;
+                  x_cmp_ri rdi slen; x_jle l_s1; x_mov_imm64 rdi slen; x_label l_s1;
+                  x_mov_imm64 rcx slen; x_sub_rr rcx rdi; -- avail
+                  x_cmp_ri rsi 0; x_jge l_l0; x_mov_imm64 rsi 0; x_label l_l0;
+                  x_cmp_rr rsi rcx; x_jle l_l1; x_mov_rr rsi rcx; x_label l_l1;
+                  x_mov_abs64 r8 slit_lbl; x_add_rr rdi r8;
+                  x_call "_vm_alloc_bytes_copy"
+                ] a3i, l2 + 4, #tree>
+            | _ ->
+                let <a1, l1, t1> = emit_e ctx env lfns next_slot false s acc lid in
+                let a1b = emit_coerce t1 #bytes fb_lbl a1 in
+                let a2 = x_push rax :: a1b in
+                let <a3, l2, t2> = emit_e ctx env lfns next_slot false off a2 l1 in
+                let a3i = emit_coerce t2 #int fb_lbl a3 in
+                let a4 = x_push rax :: a3i in
+                let <a5, l3, t3> = emit_e ctx env lfns next_slot false ln a4 l2 in
+                let a5i = emit_coerce t3 #int fb_lbl a5 in
+                <rev_prepend [x_mov_rr rdx rax; x_pop rsi; x_pop rdi; x_call "_vm_alloc_bytes_subslice"] a5i, l3, #tree>)
+       | _ -> <x_jmp fb_lbl :: acc, lid, #tree>)
+  | pname == "bytes.concat" ->
+      (match args with
+       | [a; b] -> emit_binop emit_e ctx env lfns next_slot "++" a b acc lid
+       | _ -> <x_jmp fb_lbl :: acc, lid, #tree>)
+  | pname == "bytes.eq" || pname == "tree.eq" ->
+      (match args with
+       | [a; b] -> emit_binop emit_e ctx env lfns next_slot "==" a b acc lid
+       | _ -> <x_jmp fb_lbl :: acc, lid, #bool>)
+  | _ ->
+      (match args with
+       | [a; b] ->
+           let <a1, l1, t1> = emit_e ctx env lfns next_slot false a acc lid in
+           let a1i = emit_coerce t1 #int fb_lbl a1 in
+           let a2 = x_push rax :: a1i in
+           let <a3, l2, t2> = emit_e ctx env lfns next_slot false b a2 l1 in
+           let a3i = emit_coerce t2 #int fb_lbl a3 in
+           let a4 = rev_prepend [x_mov_rr rcx rax; x_pop rax] a3i in
+           (cond
+            | pname == "int.add"  -> <x_add_rr rax rcx :: a4, l2, #int>
+            | pname == "int.sub"  -> <x_sub_rr rax rcx :: a4, l2, #int>
+            | pname == "int.mul"  -> <x_imul_rr rax rcx :: a4, l2, #int>
+            | pname == "int.div"  -> let <ar, lr> = emit_binop_op cur_id fb_lbl "/" a4 l2 in <ar, lr, #int>
+            | pname == "int.mod"  -> let <ar, lr> = emit_binop_op cur_id fb_lbl "%" a4 l2 in <ar, lr, #int>
+            | pname == "int.band" -> <x_and_rr rax rcx :: a4, l2, #int>
+            | pname == "int.bor"  -> <x_or_rr rax rcx :: a4, l2, #int>
+            | pname == "int.bxor" -> <x_xor_rr rax rcx :: a4, l2, #int>
+            | pname == "int.cmp" ->
+                let lt_l = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l2 in
+                let eq_l = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (l2 + 1) in
+                let dn_l = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (l2 + 2) in
+                <rev_prepend [
+                  x_cmp_rr rax rcx; x_jz eq_l; x_jl lt_l;
+                  x_mov_imm64 rax 1; x_jmp dn_l;
+                  x_label lt_l; x_mov_imm64 rax (-1); x_jmp dn_l;
+                  x_label eq_l; x_mov_imm64 rax 0;
+                  x_label dn_l
+                ] a4, l2 + 3, #int>
+            | pname == "int.shl" ->
+                let dn_l = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l2 in
+                let z_l  = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (l2 + 1) in
+                <rev_prepend [
+                  x_cmp_ri rcx 0; x_jl fb_lbl;
+                  x_cmp_ri rcx 64; x_jge z_l;
+                  x_shl_cl rax; x_jmp dn_l;
+                  x_label z_l; x_mov_imm64 rax 0;
+                  x_label dn_l
+                ] a4, l2 + 2, #int>
+            | pname == "int.shr" ->
+                let dn_l = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l2 in
+                let z_l  = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (l2 + 1) in
+                <rev_prepend [
+                  x_cmp_ri rcx 0; x_jl fb_lbl;
+                  x_cmp_ri rcx 64; x_jge z_l;
+                  x_shr_cl rax; x_jmp dn_l;
+                  x_label z_l; x_mov_imm64 rax 0;
+                  x_label dn_l
+                ] a4, l2 + 2, #int>
+            | pname == "int.ashr" ->
+                let dn_l = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l2 in
+                let hi_l = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (l2 + 1) in
+                <rev_prepend [
+                  x_cmp_ri rcx 0; x_jl fb_lbl;
+                  x_cmp_ri rcx 64; x_jge hi_l;
+                  x_sar_cl rax; x_jmp dn_l;
+                  x_label hi_l; x_sar_ri rax 63;
+                  x_label dn_l
+                ] a4, l2 + 2, #int>
+            | _ -> <x_jmp fb_lbl :: a4, l2, #int>)
+       | _ -> <x_jmp fb_lbl :: acc, lid, #int>)
+
+def emit_std_call emit_e ctx env lfns next_slot cname args acc lid =
+  let <_, cur_id, _, fn_ids, sigs, _, lit_tbl, _, fb_lbl, _> = ctx in
+  cond
+  | cname == "bytes_len" -> emit_prim emit_e ctx env lfns next_slot "bytes.len" args acc lid
+  | cname == "bytes_at" -> emit_prim emit_e ctx env lfns next_slot "bytes.at" args acc lid
+  | cname == "bytes_slice" -> emit_prim emit_e ctx env lfns next_slot "bytes.slice" args acc lid
+  | cname == "int_to_bytes" -> emit_prim emit_e ctx env lfns next_slot "int.to_bytes" args acc lid
+  | cname == "int_band" -> emit_prim emit_e ctx env lfns next_slot "int.band" args acc lid
+  | cname == "int_bor" -> emit_prim emit_e ctx env lfns next_slot "int.bor" args acc lid
+  | cname == "int_bxor" -> emit_prim emit_e ctx env lfns next_slot "int.bxor" args acc lid
+  | cname == "int_bnot" -> emit_prim emit_e ctx env lfns next_slot "int.bnot" args acc lid
+  | cname == "int_shl" -> emit_prim emit_e ctx env lfns next_slot "int.shl" args acc lid
+  | cname == "int_shr" -> emit_prim emit_e ctx env lfns next_slot "int.shr" args acc lid
+  | cname == "int_ashr" -> emit_prim emit_e ctx env lfns next_slot "int.ashr" args acc lid
+  | cname == "max_int" || cname == "min_int" ->
+      (match args with
+       | [a; b] ->
+           let <a1, l1, t1> = emit_e ctx env lfns next_slot false a acc lid in
+           let a1i = emit_coerce t1 #int fb_lbl a1 in
+           let a2 = x_push rax :: a1i in
+           let <a3, l2, t2> = emit_e ctx env lfns next_slot false b a2 l1 in
+           let a3i = emit_coerce t2 #int fb_lbl a3 in
+           let dn = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l2 in
+           let cmp_j = if cname == "max_int" then x_jge dn else x_jle dn in
+           <rev_prepend [x_mov_rr rcx rax; x_pop rax; x_cmp_rr rax rcx; cmp_j; x_mov_rr rax rcx; x_label dn] a3i, l2 + 1, #int>
+       | _ -> <x_jmp fb_lbl :: acc, lid, #int>)
+  | cname == "abs_int" ->
+      (match args with
+       | [a] ->
+           let <a1, l1, t1> = emit_e ctx env lfns next_slot false a acc lid in
+           let a1i = emit_coerce t1 #int fb_lbl a1 in
+           let dn = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l1 in
+           <rev_prepend [x_cmp_ri rax 0; x_jge dn; x_neg_r rax; x_label dn] a1i, l1 + 1, #int>
+       | _ -> <x_jmp fb_lbl :: acc, lid, #int>)
+  | cname == "list_take" ->
+      (match args with
+       | [n_e; xs_e] ->
+           let <a1, l1, t1> = emit_e ctx env lfns next_slot false n_e acc lid in
+           let a1i = emit_coerce t1 #int fb_lbl a1 in
+           let a2 = x_push rax :: a1i in
+           let <a3, l2, t2> = emit_e ctx env lfns next_slot false xs_e a2 l1 in
+           let a3t = emit_coerce t2 #tree fb_lbl a3 in
+           <rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_aot_rt_list_take"] a3t, l2, #tree>
+       | _ -> <x_jmp fb_lbl :: acc, lid, #tree>)
+  | cname == "bytes_join" ->
+      (match args with
+       | [sep_e; xs_e] ->
+           let <a1, l1, t1> = emit_e ctx env lfns next_slot false sep_e acc lid in
+           let a1t = emit_coerce t1 #tree fb_lbl a1 in
+           let a2 = x_push rax :: a1t in
+           let <a3, l2, t2> = emit_e ctx env lfns next_slot false xs_e a2 l1 in
+           let a3t = emit_coerce t2 #tree fb_lbl a3 in
+           <rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_aot_rt_bytes_join"; x_cmp_ri rax 0; x_jl fb_lbl] a3t, l2, #tree>
+       | _ -> <x_jmp fb_lbl :: acc, lid, #tree>)
+  | cname == "list_map" ->
+      (match args with
+       | [<"e_var" | map_fn>; xs_e] ->
+           (match kv_get map_fn sigs with
+            | <"some" | <"sig" | [<_, pt>], rty>> ->
+                let cid = match kv_get map_fn fn_ids with | <"some" | c> -> c | _ -> -1 in
+                if cid < 0 then <x_jmp fb_lbl :: acc, lid, #tree>
+                else
+                  let <a1, l1, txs> = emit_e ctx env lfns next_slot false xs_e acc lid in
+                  let a1t = emit_coerce txs #tree fb_lbl a1 in
+                  let lp = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l1 in
+                  let dn = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (l1 + 1) in
+                  let clbl = "_aot_fn_" ++ int_to_bytes cid in
+                  let a2 = rev_prepend [
+                    x_push rbx;
+                    x_mov_rr rbx rax;
+                    x_mov_imm64 rax 0;
+                    x_push rax;        -- acc = []
+                    x_label lp;
+                    x_mov_rr rdi rbx;
+                    x_call "_vm_unpack_pair";
+                    x_test_rr rcx rcx; x_jz dn;
+                    x_mov_rr rbx rdx   -- tail
+                  ] a1t in
+                  let a3 = emit_coerce #tree pt fb_lbl a2 in
+                  let a4 = rev_prepend [x_mov_rr rdi rax; x_call clbl; x_test_rr rdx rdx; x_jnz fb_lbl] a3 in
+                  let a5 = emit_coerce rty #tree fb_lbl a4 in
+                  let a6 = rev_prepend [
+                    x_pop rsi;         -- acc
+                    x_mov_rr rdi rax;
+                    x_call "_vm_alloc_fork";
+                    x_push rax;        -- new acc
+                    x_jmp lp;
+                    x_label dn;
+                    x_pop rsi;         -- rev acc
+                    x_pop rbx;
+                    x_call "_jet_list_rev";
+                    x_cmp_ri rax 0; x_jl fb_lbl
+                  ] a5 in
+                  <a6, l1 + 2, #tree>
+            | _ -> <x_jmp fb_lbl :: acc, lid, #tree>)
+       | _ -> <x_jmp fb_lbl :: acc, lid, #tree>)
+  | cname == "list_len" ->
+      (match args with
+       | [xs] ->
+           let <a1, l1, t1> = emit_e ctx env lfns next_slot false xs acc lid in
+           let a1t = emit_coerce t1 #tree fb_lbl a1 in
+           let a2 = rev_prepend [
+             x_mov_rr rsi rax; x_call "_jet_list_len";
+             x_cmp_ri rax 0; x_jl fb_lbl;
+             x_mov_rr rdi rax; x_call "_vm_coerce_int64";
+             x_test_rr rdx rdx; x_jz fb_lbl
+           ] a1t in
+           <a2, l1, #int>
+       | _ -> <x_jmp fb_lbl :: acc, lid, #int>)
+  | cname == "list_rev" ->
+      (match args with
+       | [xs] ->
+           let <a1, l1, t1> = emit_e ctx env lfns next_slot false xs acc lid in
+           let a1t = emit_coerce t1 #tree fb_lbl a1 in
+           <rev_prepend [x_mov_rr rsi rax; x_call "_jet_list_rev"; x_cmp_ri rax 0; x_jl fb_lbl] a1t, l1, #tree>
+       | _ -> <x_jmp fb_lbl :: acc, lid, #tree>)
+  | cname == "kv_get" || cname == "kv_has" || cname == "list_mem" || cname == "bytes_cmp" || cname == "list_append" ->
+      (match args with
+       | [a; b] ->
+           let <a1, l1, t1> = emit_e ctx env lfns next_slot false a acc lid in
+           let a1t = emit_coerce t1 #tree fb_lbl a1 in
+           let a2 = x_push rax :: a1t in
+           let <a3, l2, t2> = emit_e ctx env lfns next_slot false b a2 l1 in
+           let a3t = emit_coerce t2 #tree fb_lbl a3 in
+           let jet_lbl =
+             cond
+             | cname == "kv_get" -> "_jet_kv_get"
+             | cname == "kv_has" -> "_jet_kv_has"
+             | cname == "list_mem" -> "_jet_list_mem"
+             | cname == "bytes_cmp" -> "_jet_bytes_cmp"
+             | _ -> "_jet_list_append"
+           in
+           let a4 = rev_prepend [x_mov_rr rdx rax; x_pop rsi; x_call jet_lbl; x_cmp_ri rax 0; x_jl fb_lbl] a3t in
+           if cname == "bytes_cmp" then
+             <rev_prepend [x_mov_rr rdi rax; x_call "_vm_coerce_int64"; x_test_rr rdx rdx; x_jz fb_lbl] a4, l2, #int>
+           else if cname == "kv_has" || cname == "list_mem" then
+             <a4, l2, #bool>
+           else
+             <a4, l2, #tree>
+       | _ -> <x_jmp fb_lbl :: acc, lid, #tree>)
+  | cname == "kv_set" ->
+      (match args with
+       | [<"e_str" | ks>; v; m] when bytes_len ks > 0 ->
+           let <a1, l1, t1> = emit_e ctx env lfns next_slot false v acc lid in
+           let a1t = emit_coerce t1 #tree fb_lbl a1 in
+           let a2 = x_push rax :: a1t in
+           let <a3, l2, t2> = emit_e ctx env lfns next_slot false m a2 l1 in
+           let a3t = emit_coerce t2 #tree fb_lbl a3 in
+           let lid_k = match kv_get ks lit_tbl with | <"some" | i> -> i | _ -> 0 in
+           let lbl_k = "_aot_lit_" ++ int_to_bytes lid_k in
+           let a4 = rev_prepend [
+             x_mov_rr rcx rax; x_pop rdx;
+             x_mov_abs64 rdi lbl_k; x_mov_imm64 rsi (bytes_len ks);
+             x_call "_aot_rt_kv_set_lit";
+             x_cmp_ri rax 0; x_jl fb_lbl
+           ] a3t in
+           <a4, l2, #tree>
+       | [k; v; m] ->
+           let <a1, l1, t1> = emit_e ctx env lfns next_slot false k acc lid in
+           let a1t = emit_coerce t1 #tree fb_lbl a1 in
+           let a2 = x_push rax :: a1t in
+           let <a3, l2, t2> = emit_e ctx env lfns next_slot false v a2 l1 in
+           let a3t = emit_coerce t2 #tree fb_lbl a3 in
+           let a4 = x_push rax :: a3t in
+           let <a5, l3, t3> = emit_e ctx env lfns next_slot false m a4 l2 in
+           let a5t = emit_coerce t3 #tree fb_lbl a5 in
+           let a6 = rev_prepend [
+             x_mov_rr rdx rax; x_pop rsi; x_pop rdi;
+             x_call "_aot_rt_kv_set";
+             x_cmp_ri rax 0; x_jl fb_lbl
+           ] a5t in
+           <a6, l3, #tree>
+       | _ -> <x_jmp fb_lbl :: acc, lid, #tree>)
+  | _ -> <x_jmp fb_lbl :: acc, lid, #tree>
+
+def emit_cond_arms emit_e ctx env lfns next_slot is_tail arms target_ty end_lbl acc lid =
+  let <_, cur_id, _, _, _, _, _, _, fb_lbl, _> = ctx in
+  let rec go xs a l =
+    match xs with
+    | [] ->
+        <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
+    | <"arm" | <"p_wild" |>, <>, body> :: _ ->
+        let <a1, l1, tb> = emit_e ctx env lfns next_slot is_tail body a l in
+        let a1c = emit_coerce tb target_ty fb_lbl a1 in
+        <x_label end_lbl :: a1c, l1, target_ty>
+    | <"arm" | <"p_wild" |>, <g>, body> :: rest ->
+        let next_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l in
+        let <a1, l1, tg> = emit_e ctx env lfns next_slot false g a (l + 1) in
+        let a1b = emit_coerce tg #bool fb_lbl a1 in
+        let a2 = rev_prepend [x_test_rr rax rax; x_jz next_lbl] a1b in
+        let <a3, l2, tb> = emit_e ctx env lfns next_slot is_tail body a2 l1 in
+        let a3c = emit_coerce tb target_ty fb_lbl a3 in
+        let a4 = rev_prepend [x_jmp end_lbl; x_label next_lbl] a3c in
+        go rest a4 l2
+    | _ -> <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
+  in
+  go arms acc lid
+
+def rec emit_bst_dispatch cur_id sorted def_lbl acc lid =
+  let n = list_len sorted in
+  if n == 0 then <x_jmp def_lbl :: acc, lid>
+  else if n == 1 then
+    match sorted with
+    | [<v, arm_lbl>] ->
+        <rev_prepend [x_mov_imm64 rcx v; x_cmp_rr rax rcx; x_jz arm_lbl; x_jmp def_lbl] acc, lid>
+    | _ -> <x_jmp def_lbl :: acc, lid>
+  else
+    let mid = n / 2 in
+    let <left, right_all> = split_at_n sorted mid in
+    match right_all with
+    | <v, arm_lbl> :: right ->
+        let left_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes lid in
+        let a1 = rev_prepend [x_mov_imm64 rcx v; x_cmp_rr rax rcx; x_jz arm_lbl; x_jl left_lbl] acc in
+        let <a2, l1> = emit_bst_dispatch cur_id right def_lbl a1 (lid + 1) in
+        emit_bst_dispatch cur_id left def_lbl (x_label left_lbl :: a2) l1
+    | _ -> <x_jmp def_lbl :: acc, lid>
+
+def emit_match_arms emit_e ctx env lfns scrut_slot scrut_ty next_slot is_tail arms target_ty end_lbl acc lid =
+  let <_, cur_id, _, _, _, _, lit_tbl, _, fb_lbl, _> = ctx in
+  let rec go xs a l =
+    match xs with
+    | [] ->
+        <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
+    | <"arm" | pat, guard, body> :: rest ->
+        let next_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l in
+        let <env2, ns2, a_pat, l1> =
+          emit_pat lit_tbl fb_lbl pat scrut_slot scrut_ty env next_slot next_lbl a (l + 1)
+        in
+        let <a_grd, l2> =
+          match guard with
+          | <> -> <a_pat, l1>
+          | <g> ->
+              let <ag, lg, tg> = emit_e ctx env2 lfns ns2 false g a_pat l1 in
+              let agb = emit_coerce tg #bool fb_lbl ag in
+              <rev_prepend [x_test_rr rax rax; x_jz next_lbl] agb, lg>
+          | _ -> <a_pat, l1>
+        in
+        let <a_body, l3, tb> = emit_e ctx env2 lfns ns2 is_tail body a_grd l2 in
+        let a_bodyc = emit_coerce tb target_ty fb_lbl a_body in
+        let irref = is_irrefutable_pat pat && (match guard with | <> -> true | _ -> false) in
+        if irref then
+          <x_label end_lbl :: a_bodyc, l3, target_ty>
+        else
+          let a_next = rev_prepend [x_jmp end_lbl; x_label next_lbl] a_bodyc in
+          go rest a_next l3
+    | _ -> <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
+  in
+  -- O(log K) balanced binary-search decision tree when >= 6 unguarded integer arms!
+  let <int_arms, rem_arms> =
+    if scrut_ty == #int then split_int_switch_arms arms else <[], arms>
+  in
+  if list_len int_arms >= 6 then
+    let def_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes lid in
+    let rec assign_lbls xs l acc_p acc_b =
+      match xs with
+      | [] -> <list_rev acc_p, list_rev acc_b, l>
+      | <v, body> :: rest ->
+          let al = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l in
+          assign_lbls rest (l + 1) (<v, al> :: acc_p) (<al, body> :: acc_b)
+    in
+    let <pairs, bodies, l1> = assign_lbls int_arms (lid + 1) [] [] in
+    let sorted = sort_int_arms pairs in
+    let a0 = x_load_disp rax rbp (slot_disp scrut_slot) :: acc in
+    let <a1, l2> = emit_bst_dispatch cur_id sorted def_lbl a0 l1 in
+    let rec emit_bodies bs a l =
+      match bs with
+      | [] -> <a, l>
+      | <al, body> :: rest ->
+          let <ab, lb, tb> = emit_e ctx env lfns next_slot is_tail body (x_label al :: a) l in
+          let abc = emit_coerce tb target_ty fb_lbl ab in
+          emit_bodies rest (x_jmp end_lbl :: abc) lb
+    in
+    let <a2, l3> = emit_bodies bodies a1 l2 in
+    go rem_arms (x_label def_lbl :: a2) l3
+  else
+    go arms acc lid
+
+def collect_tree_slots env =
+  let rec has_slot k xs =
+    match xs with | [] -> false | h :: t -> if h == k then true else has_slot k t
+  in
+  let rec go es seen acc =
+    match es with
+    | [] -> acc
+    | <v, <slot, ty>> :: rest ->
+        if has_slot v seen then go rest seen acc
+        else
+          let acc2 = if ty == #tree && not (has_slot slot acc) then slot :: acc else acc in
+          go rest (v :: seen) acc2
+    | _ :: rest -> go rest seen acc
+  in
+  go env [] []
+
+def emit_safepoint_gc cur_id env acc lid =
+  let slots = collect_tree_slots env in
+  let n = list_len slots in
+  if n == 0 then <acc, lid>
+  else
+    let skip_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes lid in
+    let rec push_roots xs idx a =
+      match xs with
+      | [] -> a
+      | sl :: rest ->
+          let a1 = rev_prepend [
+            x_load_disp rax rbp (slot_disp sl);
+            x_shl_ri rax 2;
+            x_mov_rr r10 r9; x_add_ri r10 idx;
+            x_store_sib8 r8 r10 rax
+          ] a in
+          push_roots rest (idx + 1) a1
+    in
+    let rec pop_roots xs idx a =
+      match xs with
+      | [] -> a
+      | sl :: rest ->
+          let a1 = rev_prepend [
+            x_mov_rr r10 r9; x_add_ri r10 idx;
+            x_load_sib8 rax r8 r10;
+            x_shr_ri rax 2; x_and_ri rax mask30;
+            x_store_disp rbp (slot_disp sl) rax
+          ] a in
+          pop_roots rest (idx + 1) a1
+    in
+    let a0 = rev_prepend [
+      x_mov_abs64 r10 "_aot_call_depth";
+      x_load_disp rax r10 0;
+      x_cmp_ri rax 1; x_jnz skip_lbl;
+      x_load_disp rax r15 vm_off_top;
+      x_cmp_ri rax 2097152; x_jl skip_lbl;
+      x_load_disp r9 r15 vm_off_sp;
+      x_mov_rr rax r9; x_add_ri rax n;
+      x_load_disp rcx r15 vm_off_k_cap;
+      x_cmp_rr rax rcx; x_jg skip_lbl;
+      x_load_disp r8 r15 vm_off_stack
+    ] acc in
+    let a1 = push_roots slots 0 a0 in
+    let a2 = rev_prepend [
+      x_mov_rr rax r9; x_add_ri rax n;
+      x_store_disp r15 vm_off_sp rax;
+      x_call "_vm_compact_bfs";
+      x_load_disp r8 r15 vm_off_stack;
+      x_load_disp r9 r15 vm_off_sp;
+      x_sub_ri r9 n;
+      x_store_disp r15 vm_off_sp r9
+    ] a1 in
+    let a3 = pop_roots slots 0 a2 in
+    <x_label skip_lbl :: a3, lid + 1>
+
+def emit_call emit_e ctx env lfns next_slot is_tail fname args acc lid =
+  let <tail_name, cur_id, <tail_base, _>, fn_ids, sigs, std_map, _, _, fb_lbl, loop_lbl> = ctx in
+  let arity = list_len args in
+  let rec eval_push_typed ps as_ a l =
+    match <ps, as_> with
+    | <[], []> -> <a, l>
+    | <<_, pt> :: pr, h :: tr> ->
+        let <a1, l1, ta> = emit_e ctx env lfns next_slot false h a l in
+        let a1c = emit_coerce ta pt fb_lbl a1 in
+        eval_push_typed pr tr (x_push rax :: a1c) l1
+    | _ -> <x_jmp fb_lbl :: a, l>
+  in
+  -- 1. Check local `let rec` / helper functions first!
+  match kv_get fname lfns with
+  | <"some" | <"lfn" | base_slot, lptypes, rty, entry_lbl, lloop_lbl>> ->
+      if is_tail && fname == tail_name then
+        let <a_p, l1> = eval_push_typed lptypes args acc lid in
+        let rec pop_slots i a =
+          if i < 0 then a
+          else pop_slots (i - 1) (rev_prepend [x_pop rax; x_store_disp rbp (slot_disp (base_slot + i)) rax] a)
+        in
+        let a_pop = pop_slots (arity - 1) a_p in
+        let <a_gc, l2> = emit_safepoint_gc cur_id env a_pop l1 in
+        <rev_prepend [x_sub_ri r12 1; x_jle fb_lbl; x_jmp lloop_lbl] a_gc, l2, rty>
+      else
+        -- Non-tail call to local fn: if currently inside fname, save/restore its param slots!
+        let inside_self = fname == tail_name in
+        let rec save_self i a =
+          if i >= arity then a
+          else save_self (i + 1) (rev_prepend [x_load_disp rax rbp (slot_disp (base_slot + i)); x_push rax] a)
+        in
+        let a0 = if inside_self then save_self 0 acc else acc in
+        let <a_p, l1> = eval_push_typed lptypes args a0 lid in
+        let rec pop_slots i a =
+          if i < 0 then a
+          else pop_slots (i - 1) (rev_prepend [x_pop rax; x_store_disp rbp (slot_disp (base_slot + i)) rax] a)
+        in
+        let a_pop = pop_slots (arity - 1) a_p in
+        let a_call =
+          if is_tail then x_call entry_lbl :: a_pop
+          else
+            rev_prepend [
+              x_mov_abs64 r10 "_aot_call_depth";
+              x_load_disp r11 r10 0; x_add_ri r11 1; x_store_disp r10 0 r11;
+              x_call entry_lbl;
+              x_mov_abs64 r10 "_aot_call_depth";
+              x_load_disp r11 r10 0; x_sub_ri r11 1; x_store_disp r10 0 r11
+            ] a_pop
+        in
+        let rec restore_self i a =
+          if i < 0 then a
+          else restore_self (i - 1) (rev_prepend [x_pop rcx; x_store_disp rbp (slot_disp (base_slot + i)) rcx] a)
+        in
+        let a_done = if inside_self then restore_self (arity - 1) a_call else a_call in
+        <a_done, l1, rty>
+  | _ ->
+      -- 2. Check top-level AOT functions
+      (match kv_get fname sigs with
+       | <"some" | <"sig" | ptypes, rty>> ->
+           let <a_p, l1> = eval_push_typed ptypes args acc lid in
+           if is_tail && fname == tail_name then
+             let rec pop_slots i a =
+               if i < 0 then a
+               else pop_slots (i - 1) (rev_prepend [x_pop rax; x_store_disp rbp (slot_disp (tail_base + i)) rax] a)
+             in
+             let a_pop = pop_slots (arity - 1) a_p in
+             let <a_gc, l2> = emit_safepoint_gc cur_id env a_pop l1 in
+             <rev_prepend [x_sub_ri r12 1; x_jle fb_lbl; x_jmp loop_lbl] a_gc, l2, rty>
+           else
+             let callee_id = match kv_get fname fn_ids with | <"some" | cid> -> cid | _ -> -1 in
+             if callee_id < 0 then <x_jmp fb_lbl :: a_p, l1, rty>
+             else
+               let rec pop_regs i a =
+                 if i < 0 then a
+                 else pop_regs (i - 1) (x_pop (arg_reg i) :: a)
+               in
+               let a_regs = pop_regs (arity - 1) a_p in
+               let callee_lbl = "_aot_fn_" ++ int_to_bytes callee_id in
+               if is_tail then
+                 <rev_prepend [x_call callee_lbl; x_test_rr rdx rdx; x_jnz fb_lbl] a_regs, l1, rty>
+               else
+                 <rev_prepend [
+                   x_mov_abs64 r10 "_aot_call_depth";
+                   x_load_disp r11 r10 0; x_add_ri r11 1; x_store_disp r10 0 r11;
+                   x_call callee_lbl;
+                   x_mov_abs64 r10 "_aot_call_depth";
+                   x_load_disp r11 r10 0; x_sub_ri r11 1; x_store_disp r10 0 r11;
+                   x_test_rr rdx rdx; x_jnz fb_lbl
+                 ] a_regs, l1, rty>
+       | _ ->
+           -- 3. Check `core/std` direct native fast-calls
+           (match kv_get fname std_map with
+            | <"some" | cname> -> emit_std_call emit_e ctx env lfns next_slot cname args acc lid
+            | _ -> <x_jmp fb_lbl :: acc, lid, #tree>))
+
+-- O(1) shallow return-rep estimator (never recurses into nested matches/lets)
+def quick_expr_ty consts std_map env sigs expr =
+  match expr with
+  | <"e_num" | _> -> #int
+  | <"e_neg" | _> -> #int
+  | <"e_bool" | _> -> #bool
+  | <"e_not" | _> -> #bool
+  | <"e_var" | v> ->
+      (match kv_get v env with
+       | <"some" | <_, ty>> -> ty
+       | _ ->
+           (match kv_get v consts with
+            | <"some" | <"c_int" | _>> -> #int
+            | <"some" | <"c_bool" | _>> -> #bool
+            | _ -> #tree))
+  | <"e_binop" | op, _, _> ->
+      cond
+      | is_int_arith_op op -> #int
+      | is_int_cmp_op op || op == "==" || op == "!=" || op == "&&" || op == "||" -> #bool
+      | _ -> #tree
+  | <"e_prim" | pname, _> ->
+      cond
+      | is_int_prim2 pname || pname == "int.bnot" || pname == "bytes.len" || pname == "bytes.at" || pname == "tree.size" -> #int
+      | pname == "bytes.eq" || pname == "tree.eq" -> #bool
+      | _ -> #tree
+  | <"e_app" | _, _> ->
+      (match collect_app expr with
+       | <"call" | fname, _> ->
+           (match kv_get fname sigs with
+            | <"some" | <"sig" | _, rty>> -> rty
+            | _ ->
+                (match kv_get fname std_map with
+                 | <"some" | cname> ->
+                     (match std_fn_sig cname with | <"ok" | _, rty> -> rty | _ -> #tree)
+                 | _ -> #tree))
+       | _ -> #tree)
+  | _ -> #tree
+
+def quick_arms_target_ty consts std_map env sigs arms =
+  let rec go xs cur =
+    match xs with
+    | [] -> (match cur with | <"some" | t> -> t | _ -> #tree)
+    | <"arm" | _, _, body> :: rest ->
+        let tb = quick_expr_ty consts std_map env sigs body in
+        let nc =
+          match cur with
+          | <"none" |> -> <"some" | tb>
+          | <"some" | c> -> <"some" | unify_rep c tb>
+          | _ -> <"some" | #tree>
+        in
+        if nc == <"some" | #tree> then #tree else go rest nc
+    | _ :: rest -> go rest cur
+  in
+  go arms (<"none" |>)
+
+def rec emit_list_build emit_e ctx env lfns next_slot xs acc lid =
+  let <_, _, _, _, _, _, _, _, fb_lbl, _> = ctx in
+  match xs with
+  | [] -> <x_mov_imm64 rax 0 :: acc, lid>
+  | h :: t ->
+      let <a1, l1, th> = emit_e ctx env lfns next_slot false h acc lid in
+      let a1t = emit_coerce th #tree fb_lbl a1 in
+      let a2 = x_push rax :: a1t in
+      let <a3, l2> = emit_list_build emit_e ctx env lfns next_slot t a2 l1 in
+      <rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_vm_alloc_fork"] a3, l2>
+
+-- Main expression emitter: returns `<acc2, next_lid, rep_ty>`.
+def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
+  let <tail_name, cur_id, <tail_base, cur_rty>, fn_ids, sigs, std_map, lit_tbl, consts, fb_lbl, loop_lbl> = ctx in
+  match expr with
+  | <"e_num" | n> ->
+      <x_mov_imm64 rax n :: acc, lid, #int>
+  | <"e_bool" | true> ->
+      <x_mov_imm64 rax 1 :: acc, lid, #bool>
+  | <"e_bool" | false> ->
+      <x_mov_imm64 rax 0 :: acc, lid, #bool>
+  | <"e_leaf" |> ->
+      <x_mov_imm64 rax 0 :: acc, lid, #tree>
+  | <"e_str" | s> ->
+      <emit_lit_handle lit_tbl s acc, lid, #tree>
+  | <"e_kw" | s> ->
+      <emit_lit_handle lit_tbl s acc, lid, #tree>
+  | <"e_var" | v> ->
+      (match kv_get v env with
+       | <"some" | <k, ty>> ->
+           <x_load_disp rax rbp (slot_disp k) :: acc, lid, ty>
+       | _ ->
+           (match kv_get v consts with
+            | <"some" | <"c_int" | n>> -> <x_mov_imm64 rax n :: acc, lid, #int>
+            | <"some" | <"c_bool" | true>> -> <x_mov_imm64 rax 1 :: acc, lid, #bool>
+            | <"some" | <"c_bool" | false>> -> <x_mov_imm64 rax 0 :: acc, lid, #bool>
+            | <"some" | <"c_str" | s>> -> <emit_lit_handle lit_tbl s acc, lid, #tree>
+            | <"some" | <"c_leaf" |>> -> <x_mov_imm64 rax 0 :: acc, lid, #tree>
+            | _ -> <x_jmp fb_lbl :: acc, lid, #tree>))
+  | <"e_neg" | e> ->
+      let <a1, l1, t1> = emit_expr ctx env lfns next_slot false e acc lid in
+      let a1i = emit_coerce t1 #int fb_lbl a1 in
+      <x_neg_r rax :: a1i, l1, #int>
+  | <"e_not" | e> ->
+      let <a1, l1, t1> = emit_expr ctx env lfns next_slot false e acc lid in
+      let a1b = emit_coerce t1 #bool fb_lbl a1 in
+      <x_xor_ri rax 1 :: a1b, l1, #bool>
+  | <"e_stem" | e> ->
+      let <a1, l1, t1> = emit_expr ctx env lfns next_slot false e acc lid in
+      let a1t = emit_coerce t1 #tree fb_lbl a1 in
+      <rev_prepend [x_mov_rr rdi rax; x_call "_vm_alloc_stem"] a1t, l1, #tree>
+  | <"e_fork" | a, b> ->
+      let <a1, l1, t1> = emit_expr ctx env lfns next_slot false a acc lid in
+      let a1t = emit_coerce t1 #tree fb_lbl a1 in
+      let a2 = x_push rax :: a1t in
+      let <a3, l2, t2> = emit_expr ctx env lfns next_slot false b a2 l1 in
+      let a3t = emit_coerce t2 #tree fb_lbl a3 in
+      <rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_vm_alloc_fork"] a3t, l2, #tree>
+  | <"e_cons" | a, b> ->
+      emit_expr ctx env lfns next_slot false (<"e_fork" | a, b>) acc lid
+  | <"e_list" | xs> ->
+      let <a1, l1> = emit_list_build emit_expr ctx env lfns next_slot xs acc lid in
+      <a1, l1, #tree>
+  | <"e_rose" | tag, xs> ->
+      let a0 = emit_lit_handle lit_tbl tag acc in
+      let a1 = x_push rax :: a0 in
+      let <a2, l1> = emit_list_build emit_expr ctx env lfns next_slot xs a1 lid in
+      <rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_vm_alloc_fork"] a2, l1, #tree>
+  | <"e_record" | fields> ->
+      let rec build_fs fs a l =
+        match fs with
+        | [] -> <x_mov_imm64 rax 0 :: a, l>
+        | <k, v> :: rest ->
+            let ak = emit_lit_handle lit_tbl k a in
+            let <av, lv, tv> = emit_expr ctx env lfns next_slot false v (x_push rax :: ak) l in
+            let avt = emit_coerce tv #tree fb_lbl av in
+            let apair = rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_vm_alloc_fork"; x_push rax] avt in
+            let <ar, lr> = build_fs rest apair lv in
+            <rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_vm_alloc_fork"] ar, lr>
+        | _ :: rest -> build_fs rest a l
+      in
+      let <a1, l1> = build_fs fields acc lid in
+      <a1, l1, #tree>
+  | <"e_field" | lhs, fname> ->
+      let <a1, l1, t1> = emit_expr ctx env lfns next_slot false lhs acc lid in
+      let a1t = emit_coerce t1 #tree fb_lbl a1 in
+      let flen = bytes_len fname in
+      if flen == 0 then
+        <rev_prepend [x_mov_rr rsi rax; x_mov_imm64 rdi 0; x_call "_aot_rt_field_get"] a1t, l1, #tree>
+      else
+        let fid = match kv_get fname lit_tbl with | <"some" | i> -> i | _ -> 0 in
+        let flbl = "_aot_lit_" ++ int_to_bytes fid in
+        <rev_prepend [x_mov_rr rdx rax; x_mov_abs64 rdi flbl; x_mov_imm64 rsi flen; x_call "_aot_rt_field_get_lit"] a1t, l1, #tree>
+  | <"e_binop" | op, lhs, rhs> ->
+      let plan = if op == "==" || op == "!=" then local_slice_test ctx env lfns lhs rhs else <> in
+      (match plan with
+       | <"slice_test" | base, off, n, id> ->
+           emit_slice_test emit_expr ctx env lfns next_slot op base off n id acc lid
+       | _ -> emit_binop emit_expr ctx env lfns next_slot op lhs rhs acc lid)
+  | <"e_prim" | pname, args> ->
+      emit_prim emit_expr ctx env lfns next_slot pname args acc lid
+  | <"e_let" | name, false, [], val, body> ->
+      let <a1, l1, tv> = emit_expr ctx env lfns next_slot false val acc lid in
+      let a2 = x_store_disp rbp (slot_disp next_slot) rax :: a1 in
+      emit_expr ctx (map_put name (<next_slot, tv>) env) lfns (next_slot + 1) is_tail body a2 l1
+  | <"e_let" | name, _, params, val, body> ->
+      -- Compile local `let rec` / helper as in-frame subroutine sharing rbp!
+      let lptypes = infer_local_fn_ptypes std_map params val in
+      let k = list_len lptypes in
+      let base_slot = next_slot in
+      let after_val_slot = expr_max_slots (base_slot + k) val in
+      let entry_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes lid in
+      let lloop_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (lid + 1) in
+      let after_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (lid + 2) in
+      let rec bind_lps ps i e =
+        match ps with
+        | [] -> e
+        | <pn, pt> :: rest -> bind_lps rest (i + 1) (map_put pn (<base_slot + i, pt>) e)
+      in
+      let lenv = bind_lps lptypes 0 env in
+      let lrty = if is_tail then cur_rty else #tree in
+      let lfn_entry = <"lfn" | base_slot, lptypes, lrty, entry_lbl, lloop_lbl> in
+      let lfns2 = map_put name lfn_entry lfns in
+      let lctx = <name, cur_id, <base_slot, lrty>, fn_ids, sigs, std_map, lit_tbl, consts, fb_lbl, lloop_lbl> in
+      let a0 = rev_prepend [x_jmp after_lbl; x_label entry_lbl; x_sub_ri rsp 8; x_label lloop_lbl] acc in
+      let <a_val, l1, tv> = emit_expr lctx lenv lfns2 (base_slot + k) true val a0 (lid + 3) in
+      let a_valc = emit_coerce tv lrty fb_lbl a_val in
+      let a_after = rev_prepend [x_add_ri rsp 8; x_ret; x_label after_lbl] a_valc in
+      emit_expr ctx env lfns2 after_val_slot is_tail body a_after l1
+  | <"e_let_pat" | pat, val, body> ->
+      let <a1, l1, tv> = emit_expr ctx env lfns next_slot false val acc lid in
+      let scrut_slot = next_slot in
+      let a2 = x_store_disp rbp (slot_disp scrut_slot) rax :: a1 in
+      let <env2, ns2, a3, l2> =
+        emit_pat lit_tbl fb_lbl pat scrut_slot tv env (next_slot + 1) fb_lbl a2 l1
+      in
+      emit_expr ctx env2 lfns ns2 is_tail body a3 l2
+  | <"e_match" | <"e_leaf" |>, arms> ->
+      let end_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes lid in
+      let target_ty =
+        if is_tail then cur_rty
+        else quick_arms_target_ty consts std_map env sigs arms
+      in
+      emit_cond_arms emit_expr ctx env lfns next_slot is_tail arms target_ty end_lbl acc (lid + 1)
+  | <"e_match" | scrut, arms> ->
+      let <a1, l1, ts> = emit_expr ctx env lfns next_slot false scrut acc lid in
+      let a2 = x_store_disp rbp (slot_disp next_slot) rax :: a1 in
+      let end_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l1 in
+      let target_ty =
+        if is_tail then cur_rty
+        else quick_arms_target_ty consts std_map env sigs arms
+      in
+      emit_match_arms emit_expr ctx env lfns next_slot ts (next_slot + 1) is_tail arms target_ty end_lbl a2 (l1 + 1)
+  | <"e_app" | _, _> ->
+      (match collect_app expr with
+       | <"call" | fname, args> ->
+           emit_call emit_expr ctx env lfns next_slot is_tail fname args acc lid
+       | _ -> <x_jmp fb_lbl :: acc, lid, #tree>)
+  | _ -> <x_jmp fb_lbl :: acc, lid, #tree>
+
+def emit_fn_asm fn_id name ptypes rty body fn_ids sigs std_map lit_tbl consts =
+  let arity = list_len ptypes in
+  let rec make_env ps i acc =
+    match ps with
+    | [] -> acc
+    | <pname, pt> :: rest -> make_env rest (i + 1) (map_put pname (<i, pt>) acc)
+  in
+  let env0 = make_env ptypes 0 [] in
+  let total_slots = expr_max_slots arity body in
+  let raw_bytes = total_slots * 8 in
+  let frame_bytes = if raw_bytes % 16 == 0 then raw_bytes else raw_bytes + 8 in
+  let fn_lbl = "_aot_fn_" ++ int_to_bytes fn_id in
+  let loop_lbl = "_aot_loop_" ++ int_to_bytes fn_id in
+  let fb_lbl = "_aot_fb_" ++ int_to_bytes fn_id in
+  let rec save_args i acc =
+    if i >= arity then list_rev acc
+    else save_args (i + 1) (x_store_disp rbp (slot_disp i) (arg_reg i) :: acc)
+  in
+  let prolog = list_concat [
+    [x_label fn_lbl; x_push rbp; x_mov_rr rbp rsp; x_push rbx; x_push r12];
+    (if frame_bytes > 0 then [x_sub_ri rsp frame_bytes] else []);
+    [x_mov_imm64 r12 100000000];
+    save_args 0 [];
+    [x_label loop_lbl]
+  ] in
+  let ctx = <name, fn_id, <0, rty>, fn_ids, sigs, std_map, lit_tbl, consts, fb_lbl, loop_lbl> in
+  let <body_rev, _, bty> = emit_expr ctx env0 [] arity true body [] 0 in
+  let body_coerced = emit_coerce bty rty fb_lbl body_rev in
+  let epilog = [
+    x_xor_rr rdx rdx;
+    x_mov_rr rsp rbp; x_sub_ri rsp 16; x_pop r12; x_pop rbx; x_pop rbp; x_ret;
+    x_label fb_lbl;
+    x_mov_imm64 rax (-2); x_mov_imm64 rdx 1;
+    x_mov_rr rsp rbp; x_sub_ri rsp 16; x_pop r12; x_pop rbx; x_pop rbp; x_ret
+  ] in
+  asm_pack_items (list_concat [prolog; list_rev body_coerced; epilog])
+
+-- Exported entry wrapper `_aot_entry_<slot>` (arity 1..4):
+--   Called by `_vm_exec_jet` with boxed VM handles in rdi, rsi, rdx, rcx (r15 = vm*).
+def emit_entry_wrapper slot fn_id ptypes rty =
+  let arity = list_len ptypes in
+  let entry_lbl = "_aot_entry_" ++ int_to_bytes slot in
+  let fb_lbl = "_aot_efb_" ++ int_to_bytes slot in
+  let fn_lbl = "_aot_fn_" ++ int_to_bytes fn_id in
+  let rec save_boxed i acc =
+    if i >= arity then list_rev acc
+    else save_boxed (i + 1) (x_store_disp rbp (0 - (8 + i * 8)) (arg_reg i) :: acc)
+  in
+  let rec coerce_all ps i acc =
+    match ps with
+    | [] -> acc
+    | <_, ty> :: rest ->
+        let load_arg = x_load_disp rdi rbp (0 - (8 + i * 8)) in
+        let dst_disp = 0 - (40 + i * 8) in
+        let step =
+          cond
+          | ty == #tree ->
+              [load_arg; x_store_disp rbp dst_disp rdi]
+          | ty == #int ->
+              [load_arg; x_call "_vm_coerce_int64";
+               x_test_rr rdx rdx; x_jz fb_lbl;
+               x_store_disp rbp dst_disp rax]
+          | ty == #bytes ->
+              [load_arg; x_call "_vm_coerce_bytes";
+               x_test_rr rdx rdx; x_jz fb_lbl;
+               x_store_disp rbp dst_disp rax]
+          | _ ->
+              [load_arg; x_call "_aot_rt_coerce_bool";
+               x_test_rr rdx rdx; x_jz fb_lbl;
+               x_store_disp rbp dst_disp rax]
+        in
+        coerce_all rest (i + 1) (list_concat [acc; step])
+  in
+  let rec load_unboxed i acc =
+    if i >= arity then list_rev acc
+    else load_unboxed (i + 1) (x_load_disp (arg_reg i) rbp (0 - (40 + i * 8)) :: acc)
+  in
+  let box_ret =
+    cond
+    | rty == #tree -> []
+    | rty == #int -> [x_mov_rr rdi rax; x_call "_vm_alloc_int"]
+    | rty == #bytes -> [x_shl_ri rax 5; x_or_ri rax 11; x_mov_rr rdi rax; x_call "_vm_alloc_node_raw"]
+    | _ -> []
+  in
+  list_concat [
+    [x_label entry_lbl; x_push rbp; x_mov_rr rbp rsp; x_sub_ri rsp 64;
+     x_mov_abs64 r10 "_aot_call_depth";
+     x_load_disp r11 r10 0; x_add_ri r11 1; x_store_disp r10 0 r11];
+    save_boxed 0 [];
+    coerce_all ptypes 0 [];
+    load_unboxed 0 [];
+    [x_call fn_lbl; x_test_rr rdx rdx; x_jnz fb_lbl];
+    box_ret;
+    [x_mov_abs64 r10 "_aot_call_depth";
+     x_load_disp r11 r10 0; x_sub_ri r11 1; x_store_disp r10 0 r11;
+     x_mov_rr rsp rbp; x_pop rbp; x_ret;
+     x_label fb_lbl;
+     x_mov_abs64 r10 "_aot_call_depth";
+     x_load_disp r11 r10 0; x_sub_ri r11 1; x_store_disp r10 0 r11;
+     x_mov_imm64 rax (-2);
+     x_mov_rr rsp rbp; x_pop rbp; x_ret]
+  ]
+
+-- ── 8. Module-Level AOT Compiler Entry Points ───────────────────────────────
+
+-- Fast parser for `tcvm pack` stdout manifest `(defs ("name" "hex64") ...)`
+def parse_manifest_export_hashes manifest =
+  let n = bytes_len manifest in
+  let start = prim("bytes.find", manifest, "(defs ") in
+  if start < 0 then []
+  else
+    let rec scan_q p =
+      if p >= n then n
+      else if bytes_at manifest p == 34 then p
+      else scan_q (p + 1)
+    in
+    let rec go p acc =
+      if p >= n then list_rev acc
+      else
+        let c = bytes_at manifest p in
+        if c == 41 then list_rev acc
+        else if c == 40 then
+          -- Expect ("name" "hex64")
+          let q1 = scan_q (p + 1) in
+          let q2 = scan_q (q1 + 1) in
+          let q3 = scan_q (q2 + 1) in
+          let q4 = scan_q (q3 + 1) in
+          if q4 < n && (q4 - q3 - 1) == 64 then
+            let dname = bytes_slice manifest (q1 + 1) (q2 - q1 - 1) in
+            let hex_s = bytes_slice manifest (q3 + 1) 64 in
+            let rec skip_close q =
+              if q >= n then n else if bytes_at manifest q == 41 then q + 1 else skip_close (q + 1)
+            in
+            go (skip_close (q4 + 1)) (<dname, hex64_to_raw32 hex_s> :: acc)
+          else list_rev acc
+        else go (p + 1) acc
+    in
+    go (start + 6) []
+
+def compile_aot_from_items items export_hashes =
+  let std_map = extract_std_map items in
+  let consts = extract_const_defs items in
+  let cands = extract_candidate_defs std_map items in
+  let sigs = solve_eligible_sigs consts std_map cands in
+  let rec collect_elig xs id acc_defs acc_ids =
+    match xs with
+    | [] -> <list_rev acc_defs, acc_ids>
+    | <"cand" | name, exported, _, ptypes, body> :: rest ->
+        (match kv_get name sigs with
+         | <"some" | <"sig" | _, rty>> ->
+             collect_elig rest (id + 1)
+               (<"elig" | id, name, exported, ptypes, rty, body> :: acc_defs)
+               (map_put name id acc_ids)
+         | _ -> collect_elig rest id acc_defs acc_ids)
+    | _ :: rest -> collect_elig rest id acc_defs acc_ids
+  in
+  let <elig_defs, fn_ids> = collect_elig cands 0 [] [] in
+  let rec build_lits xs pool =
+    match xs with
+    | [] -> pool
+    | <"elig" | _, _, _, _, _, body> :: rest ->
+        build_lits rest (collect_lits_expr consts body pool)
+    | _ :: rest -> build_lits rest pool
+  in
+  let <_, lit_tbl, lit_entries_rev> = build_lits elig_defs (<0, [], []>) in
+  let rec emit_lits xs acc =
+    match xs with
+    | [] -> list_concat (list_rev acc)
+    | <id, s> :: rest ->
+        emit_lits rest ([x_label ("_aot_lit_" ++ int_to_bytes id); x_bytes s] :: acc)
+  in
+  let lit_rodata = emit_lits (list_rev lit_entries_rev) [] in
+  let rec emit_all_fns xs acc =
+    match xs with
+    | [] -> list_concat (list_rev acc)
+    | <"elig" | id, name, _, ptypes, rty, body> :: rest ->
+        let f_asm = emit_fn_asm id name ptypes rty body fn_ids sigs std_map lit_tbl consts in
+        emit_all_fns rest (f_asm :: acc)
+    | _ :: rest -> emit_all_fns rest acc
+  in
+  let fns_asm = emit_all_fns elig_defs [] in
+  let rec emit_exports xs slot tramps wraps tbl names =
+    match xs with
+    | [] -> <list_concat (list_rev tramps), list_concat (list_rev wraps), list_concat (list_rev tbl), list_rev names>
+    | <"elig" | id, name, _, ptypes, rty, _> :: rest ->
+        let arity = list_len ptypes in
+        if arity >= 1 && arity <= 4 then
+          (match kv_get name export_hashes with
+           | <"some" | h32> ->
+               if bytes_len h32 == 32 then
+                 let jet_id = arity * 65536 + 1000 + slot in
+                 let tramp = [x_jmp ("_aot_entry_" ++ int_to_bytes slot); x_bytes "\x90\x90\x90"] in
+                 let wrap = emit_entry_wrapper slot id ptypes rty in
+                 let entry = [x_bytes h32; x_bytes (u64_le jet_id)] in
+                 emit_exports rest (slot + 1) (tramp :: tramps) (wrap :: wraps) (entry :: tbl) (name :: names)
+               else emit_exports rest slot tramps wraps tbl names
+           | _ -> emit_exports rest slot tramps wraps tbl names)
+        else emit_exports rest slot tramps wraps tbl names
+    | _ :: rest -> emit_exports rest slot tramps wraps tbl names
+  in
+  let <tramp_asm, wrap_asm, tbl_entries, jet_names> = emit_exports elig_defs 0 [] [] [] [] in
+  let aot_code = list_concat [
+    [x_align 8; x_label "_aot_trampolines"];
+    tramp_asm;
+    emit_aot_rt_helpers;
+    wrap_asm;
+    fns_asm
+  ] in
+  let sentinel = [
+    x_bytes (u64_le 0); x_bytes (u64_le 0); x_bytes (u64_le 0);
+    x_bytes (u64_le 0); x_bytes (u64_le 0)
+  ] in
+  let aot_table = list_concat [
+    [x_align 8; x_label "_aot_jet_table"];
+    tbl_entries;
+    sentinel;
+    [x_align 8; x_label "_aot_call_depth"; x_bytes (u64_le 0)];
+    lit_rodata
+  ] in
+  <"ok" | aot_code, aot_table, jet_names>
+
+export def compile_aot_from_source source export_hashes =
+  match parse_source_items source with
+  | <"ok" | items> -> compile_aot_from_items items export_hashes
+  | <"err" | msg> -> <"err" | msg>
+  | _ -> <"err" | "parse failed">
+
+-- Drop-in `tcvm build` builder entrypoint!
+-- Supports:
+--   "AOT2" || u32_le(blen) || u32_le(mlen) || bundle || pack_manifest || source (fast O(1) hashes!)
+--   "AOT1" || u32_le(blen) || bundle || source (fallback: pure-Tuna TPK3 Merkle extractor)
+export def compile_tuna_exe bundle_def =
+  match bundle_def with
+  | <payload, def_name> ->
+      let plen = bytes_len payload in
+      if plen >= 12 && bytes_slice payload 0 4 == "AOT2" then
+        let blen = u32_le_read payload 4 in
+        let mlen = u32_le_read payload 8 in
+        let bundle = bytes_slice payload 12 blen in
+        let manifest = bytes_slice payload (12 + blen) mlen in
+        let source = bytes_slice payload (12 + blen + mlen) (plen - 12 - blen - mlen) in
+        let exp_hashes = parse_manifest_export_hashes manifest in
+        match parse_source_items source with
+        | <"ok" | items> ->
+            (match compile_aot_from_items items exp_hashes with
+             | <"ok" | aot_code, aot_table, _> ->
+                 compile_tuna_exe_aot (<bundle, <def_name, <aot_code, aot_table>>>)
+             | <"err" | msg> -> <false, "aot compile error: " ++ msg>
+             | _ -> <false, "aot compile failed">)
+        | <"err" | msg> -> <false, "aot parse error: " ++ msg>
+        | _ -> <false, "aot parse failed">
+      else if plen >= 8 && bytes_slice payload 0 4 == "AOT1" then
+        let blen = u32_le_read payload 4 in
+        let bundle = bytes_slice payload 8 blen in
+        let source = bytes_slice payload (8 + blen) (plen - 8 - blen) in
+        match parse_source_items source with
+        | <"ok" | items> ->
+            let std_map = extract_std_map items in
+            let consts = extract_const_defs items in
+            let cands = extract_candidate_defs std_map items in
+            let sigs = solve_eligible_sigs consts std_map cands in
+            let exp_hashes = tpk3_export_hashes_filtered bundle sigs in
+            (match compile_aot_from_items items exp_hashes with
+             | <"ok" | aot_code, aot_table, _> ->
+                 compile_tuna_exe_aot (<bundle, <def_name, <aot_code, aot_table>>>)
+             | <"err" | msg> -> <false, "aot compile error: " ++ msg>
+             | _ -> <false, "aot compile failed">)
+        | <"err" | msg> -> <false, "aot parse error: " ++ msg>
+        | _ -> <false, "aot parse failed">
+      else
+        <false, "core/aot_x64: expected AOT1 or AOT2 payload">
+  | _ -> <false, "core/aot_x64: expected <payload, def_name>">
+
+-- Check actual emitted calls. Execution parity alone would also pass on VM fallback.
+-- Skip the shared helpers preceding the single compiled function.
+def rec check_calls code fused slices copies =
+  match code with
+  | [] -> fused == 0 && slices == 0 && copies == 0
+  | <"rel32" | "\xe8", "_aot_rt_slice_eq_lit"> :: rest -> check_calls rest (fused - 1) slices copies
+  | <"rel32" | "\xe8", "_vm_alloc_bytes_subslice"> :: rest -> check_calls rest fused (slices - 1) copies
+  | <"rel32" | "\xe8", "_vm_alloc_bytes_copy"> :: rest -> check_calls rest fused slices (copies - 1)
+  | _ :: rest -> check_calls rest fused slices copies
+
+def rec body_code code =
+  match code with
+  | [] -> []
+  | <"label" | "_aot_fn_0"> :: rest -> rest
+  | _ :: rest -> body_code rest
+
+def slice_test_calls body fused slices copies =
+  let source = "import \"core/std\" [bytes_slice as cut]\nexport def probe s i = " ++ body in
+  match compile_aot_from_source source [<"probe", "00000000000000000000000000000001">] with
+  | <"ok" | asm, _, ["probe"]> ->
+      check_calls (body_code asm) fused slices copies
+  | _ -> false
+
+spec compile_aot_from_source
+  "Pure-Tuna Level 2b AOT x86-64 jet compiler: scalars, #tree data, patterns, records, let rec loops, and BST match."
+  status implemented
+  caps []
+  accept "Compiles let rec loop and record kv_set to valid x86-64 code" =
+    let sample =
+      "import \"core/std\" [kv_set]\n"
+      ++ "export def sum_to n =\n"
+      ++ "  let rec go i acc = if i <= 0 then acc else go (i - 1) (acc + i) in\n"
+      ++ "  go n 0\n"
+      ++ "export def bump_port r = kv_set \"port\" (r.port + 1) r\n"
+    in
+    let h1 = "00000000000000000000000000000001" in
+    let h2 = "00000000000000000000000000000002" in
+    match compile_aot_from_source sample [<"sum_to", h1>; <"bump_port", h2>] with
+    | <"ok" | aot_code, _, names> ->
+        list_len names == 2 && list_len aot_code > 40
+    | _ -> false
+  accept "alias and nonconstant offset" = slice_test_calls "cut s (i + 2) 2 == \"ab\"" 1 0 0
+  accept "primitive inequality" = slice_test_calls "prim(\"bytes.slice\", s, i, 2) != \"ab\"" 1 0 0
+  accept "escaping slice" = slice_test_calls "cut s i 2" 0 1 0
+  accept "truncation" = slice_test_calls "cut s i 3 == \"ab\"" 0 1 1
+  accept "dynamic length" = slice_test_calls "cut s 0 i == \"ab\"" 0 1 1
+  accept "empty literal" = slice_test_calls "cut s i 0 == \"\"" 0 1 0
+  accept "shadowed import" = slice_test_calls "let cut x y z = x in cut s i 2 == \"ab\"" 0 0 1

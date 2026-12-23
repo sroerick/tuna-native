@@ -1,0 +1,208 @@
+-- core/linux_sys: Pure-Tuna Linux x86-64 Syscall Library & Standalone epoll
+-- HTTP Server ELF64 Generator (caps []).
+-- Zero OCaml, zero libc, zero libunix — emits direct Linux x86-64 syscalls
+-- (socket, setsockopt, bind, listen, epoll_create1, epoll_ctl, epoll_wait,
+-- accept, read, write, openat, renameat2, mmap, mprotect, munmap, exit).
+
+import "core/std" [list_concat]
+import "core/asm" [
+  byte_of, u16_le, u32_le,
+  rax, rbx, rcx, rdx, rsi, rdi, r8, r9, r10, r12, r13, r14,
+  x_bytes, x_label, x_space, x_align,
+  x_mov_imm64, x_mov_abs64, x_mov_rr, x_cmp_rr, x_test_rr,
+  x_jl, x_jz, x_jmp, x_syscall
+]
+import "core/elf" [elf_build]
+
+-- ── Linux x86-64 Syscall Numbers ────────────────────────────────────────────
+
+export def nr_read          = 0
+export def nr_write         = 1
+export def nr_close         = 3
+export def nr_stat          = 4
+export def nr_fstat         = 5
+export def nr_lseek         = 8
+export def nr_mmap          = 9
+export def nr_mprotect      = 10
+export def nr_munmap        = 11
+export def nr_dup2          = 33
+export def nr_getpid        = 39
+export def nr_socket        = 41
+export def nr_connect       = 42
+export def nr_accept        = 43
+export def nr_bind          = 49
+export def nr_listen        = 50
+export def nr_getsockname   = 51
+export def nr_setsockopt    = 54
+export def nr_fork          = 57
+export def nr_vfork         = 58
+export def nr_execve        = 59
+export def nr_exit          = 60
+export def nr_wait4         = 61
+export def nr_fcntl         = 72
+export def nr_getcwd        = 79
+export def nr_readlink      = 89
+export def nr_clock_gettime = 228
+export def nr_epoll_wait    = 232
+export def nr_epoll_ctl     = 233
+export def nr_openat        = 257
+export def nr_mkdirat       = 258
+export def nr_unlinkat      = 263
+export def nr_epoll_create1 = 291
+export def nr_pipe2         = 293
+export def nr_getrandom     = 318
+export def nr_renameat2     = 316
+
+export def at_fdcwd             = (-100)
+export def o_rdonly             = 0
+export def o_wronly_creat_trunc = 577
+export def af_unix              = 1
+export def af_inet              = 2
+export def sock_stream          = 1
+export def sock_nonblock        = 2048
+export def f_getfl              = 3
+export def f_setfl              = 4
+export def o_nonblock           = 2048
+export def epollin              = 1
+export def epollout             = 4
+export def epoll_ctl_add        = 1
+export def epoll_ctl_del        = 2
+export def epoll_ctl_mod        = 3
+export def eagain               = 11
+export def eintr                = 4
+export def clock_realtime       = 0
+
+-- Build 16-byte Linux sockaddr_in for 127.0.0.1:<port>
+def sockaddr_loopback port =
+  let hi = (port / 256) % 256 in
+  let lo = port % 256 in
+  u16_le 2                        -- AF_INET = 2
+  ++ byte_of hi ++ byte_of lo     -- sin_port (big-endian)
+  ++ "\x7f\x00\x00\x01"           -- 127.0.0.1
+  ++ "\x00\x00\x00\x00\x00\x00\x00\x00"
+
+-- Standalone single-request epoll HTTP server on 127.0.0.1:<port>:
+-- Serves one HTTP request via epoll_wait and responds with 200 OK + "tcvm-x64-epoll".
+export def compile_epoll_http_server_x64 port =
+  let resp = "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\ntcvm-x64-epoll" in
+  let resp_len = prim("bytes.len", resp) in
+  let code = [
+    x_label "_start";
+    -- 1. sfd = socket(AF_INET=2, SOCK_STREAM=1, 0)
+    x_mov_imm64 rax nr_socket;
+    x_mov_imm64 rdi 2;
+    x_mov_imm64 rsi 1;
+    x_mov_imm64 rdx 0;
+    x_syscall;
+    x_mov_rr r12 rax;                 -- r12 = sfd
+
+    -- 2. setsockopt(sfd, SOL_SOCKET=1, SO_REUSEADDR=2, &_one, 4)
+    x_mov_imm64 rax nr_setsockopt;
+    x_mov_rr rdi r12;
+    x_mov_imm64 rsi 1;
+    x_mov_imm64 rdx 2;
+    x_mov_abs64 r10 "_one";
+    x_mov_imm64 r8 4;
+    x_syscall;
+
+    -- 3. bind(sfd, &_addr, 16)
+    x_mov_imm64 rax nr_bind;
+    x_mov_rr rdi r12;
+    x_mov_abs64 rsi "_addr";
+    x_mov_imm64 rdx 16;
+    x_syscall;
+    x_mov_imm64 rcx 0;
+    x_cmp_rr rax rcx;
+    x_jl "_fail";
+
+    -- 4. listen(sfd, 16)
+    x_mov_imm64 rax nr_listen;
+    x_mov_rr rdi r12;
+    x_mov_imm64 rsi 16;
+    x_syscall;
+
+    -- 5. epfd = epoll_create1(0)
+    x_mov_imm64 rax nr_epoll_create1;
+    x_mov_imm64 rdi 0;
+    x_syscall;
+    x_mov_rr r13 rax;                 -- r13 = epfd
+
+    -- 6. epoll_ctl(epfd, EPOLL_CTL_ADD=1, sfd, &_ev)
+    x_mov_imm64 rax nr_epoll_ctl;
+    x_mov_rr rdi r13;
+    x_mov_imm64 rsi 1;
+    x_mov_rr rdx r12;
+    x_mov_abs64 r10 "_ev_in";
+    x_syscall;
+
+    -- 7. epoll_wait(epfd, &_ev_out, 1, 5000)
+    x_mov_imm64 rax nr_epoll_wait;
+    x_mov_rr rdi r13;
+    x_mov_abs64 rsi "_ev_out";
+    x_mov_imm64 rdx 1;
+    x_mov_imm64 r10 5000;
+    x_syscall;
+    x_mov_imm64 rcx 1;
+    x_cmp_rr rax rcx;
+    x_jl "_fail";
+
+    -- 8. cfd = accept(sfd, 0, 0)
+    x_mov_imm64 rax nr_accept;
+    x_mov_rr rdi r12;
+    x_mov_imm64 rsi 0;
+    x_mov_imm64 rdx 0;
+    x_syscall;
+    x_mov_rr r14 rax;                 -- r14 = cfd
+
+    -- 9. read(cfd, &_reqbuf, 1024)
+    x_mov_imm64 rax nr_read;
+    x_mov_rr rdi r14;
+    x_mov_abs64 rsi "_reqbuf";
+    x_mov_imm64 rdx 1024;
+    x_syscall;
+
+    -- 10. write(cfd, &_resp, resp_len)
+    x_mov_imm64 rax nr_write;
+    x_mov_rr rdi r14;
+    x_mov_abs64 rsi "_resp";
+    x_mov_imm64 rdx resp_len;
+    x_syscall;
+
+    -- 11. close(cfd), close(sfd), close(epfd), exit(0)
+    x_mov_imm64 rax nr_close; x_mov_rr rdi r14; x_syscall;
+    x_mov_imm64 rax nr_close; x_mov_rr rdi r12; x_syscall;
+    x_mov_imm64 rax nr_close; x_mov_rr rdi r13; x_syscall;
+    x_mov_imm64 rax nr_exit;  x_mov_imm64 rdi 0; x_syscall;
+
+    x_label "_fail";
+    x_mov_imm64 rax nr_exit;
+    x_mov_imm64 rdi 1;
+    x_syscall
+  ] in
+  let rodata = [
+    x_align 4;
+    x_label "_one";   x_bytes (u32_le 1);
+    x_label "_addr";  x_bytes (sockaddr_loopback port);
+    -- struct epoll_event on x86-64 is packed (12 bytes): u32 events=EPOLLIN(1) + u64 data=0
+    x_label "_ev_in"; x_bytes (u32_le 1 ++ "\x00\x00\x00\x00\x00\x00\x00\x00");
+    x_label "_resp";  x_bytes resp
+  ] in
+  let bss = [
+    x_align 16;
+    x_label "_ev_out"; x_space 16;
+    x_label "_reqbuf"; x_space 1024
+  ] in
+  elf_build (list_concat [code; rodata; bss])
+
+-- ── Specs ───────────────────────────────────────────────────────────────────
+
+spec compile_epoll_http_server_x64
+  "Compiles a standalone pure-Linux-syscall epoll HTTP server ELF64 binary in pure Tuna."
+  status implemented
+  caps []
+  accept "Emits compact standalone epoll HTTP server ELF64 (< 800 bytes)" =
+    match compile_epoll_http_server_x64 18999 with
+    | <"ok" | bin> ->
+        prim("bytes.slice", bin, 0, 4) == "\x7fELF"
+        && prim("bytes.len", bin) < 800
+    | _ -> false

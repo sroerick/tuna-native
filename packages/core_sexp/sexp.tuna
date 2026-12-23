@@ -1,0 +1,439 @@
+-- core/sexp: Pure-Tuna S-expression reader/printer with source spans,
+-- quoted strings, destructuring helpers, and structured diagnostics (caps []).
+
+import "core/std" [bytes_len, bytes_at, bytes_slice, bytes_join, int_to_bytes, list_map, list_rev]
+
+spec core_sexp
+  "Pure-Tuna S-expression library with source locations, quoted strings, printer, destructuring, and structured error context (caps [])."
+  status implemented
+  caps []
+  accept "parses atoms, quoted strings, comments, and nested lists with spans" =
+    let src = "; header\n(score 114\n  (part \"Lead Uke\" (note C#4 6)))\n" in
+    match parse_sexps_spanned src with
+    | <"ok" | [root]> ->
+        sexp_span root == <"some" | <"span" | 2, 1, 9>>
+        && (match strip_spans root with
+            | <"list" | [<"atom" | "score">; <"atom" | "114">; <"list" | [<"atom" | "part">; <"string" | "Lead Uke">; <"list" | [<"atom" | "note">; <"atom" | "C#4">; <"atom" | "6">]>]>]> -> true
+            | _ -> false)
+    | _ -> false
+  accept "round-trips printing and reading" =
+    let src = "(song \"Psalm 56\" (tempo 114) (line \"hello\\nworld\"))" in
+    match parse_sexps src with
+    | <"ok" | [node]> ->
+        let printed = sexp_to_bytes node in
+        parse_sexps printed == <"ok" | [node]>
+    | _ -> false
+  accept "structured diagnostics accumulate path context with line:col" =
+    let src = "(verse\n  (uke C#4))" in
+    match parse_sexps_spanned src with
+    | <"ok" | [root]> ->
+        let res =
+          result_ctx "Verse 2" (
+            result_ctx "Uke" (
+              match sexp_as_list root with
+              | <"ok" | [_; part]> ->
+                  (match sexp_as_list part with
+                   | <"ok" | [_; bad]> ->
+                       <"err" | diag_at bad "a duration in ticks" (sexp_to_bytes bad)>
+                   | err -> err)
+              | err -> err))
+        in
+        (match res with
+         | <"err" | d> ->
+             let msg = diag_format "study.song" d in
+             msg == "study.song:2:8\n  Verse 2 -> Uke\n  Expected: a duration in ticks\n  Received: C#4"
+         | _ -> false)
+    | _ -> false
+
+-- --- 1. Span & Structured Diagnostics ---
+
+export def span_line sp =
+  match sp with
+  | <"span" | line, _, _> -> line
+  | _ -> 0
+
+export def span_col sp =
+  match sp with
+  | <"span" | _, col, _> -> col
+  | _ -> 0
+
+export def span_offset sp =
+  match sp with
+  | <"span" | _, _, off> -> off
+  | _ -> 0
+
+export def diag_new span_opt expected received =
+  <"diag" | span_opt, [], expected, received>
+
+export def sexp_span node =
+  match node with
+  | <"spanned" | sp, _> -> <"some" | sp>
+  | _ -> <"none" |>
+
+export def sexp_unspan node =
+  match node with
+  | <"spanned" | _, inner> -> inner
+  | other -> other
+
+export def diag_at node expected received =
+  diag_new (sexp_span node) expected received
+
+export def diag_add_ctx label d =
+  match d with
+  | <"diag" | sp, path, expected, received> ->
+      <"diag" | sp, label :: path, expected, received>
+  | msg ->
+      <"diag" | <"none" |>, [label], msg, "">
+
+export def result_ctx label res =
+  match res with
+  | <"ok" | v> -> <"ok" | v>
+  | <"err" | d> -> <"err" | diag_add_ctx label d>
+  | other -> other
+
+export def diag_format source_name d =
+  match d with
+  | <"diag" | sp_opt, path, expected, received> ->
+      let loc =
+        match sp_opt with
+        | <"some" | <"span" | line, col, _>> ->
+            let prefix =
+              match bytes_len source_name > 0 with
+              | true -> source_name ++ ":"
+              | false -> ""
+            in
+            prefix ++ int_to_bytes line ++ ":" ++ int_to_bytes col
+        | _ -> source_name
+      in
+      let path_line =
+        match path with
+        | [] -> ""
+        | _ -> "  " ++ bytes_join " -> " path
+      in
+      let exp_line =
+        match bytes_len expected > 0 with
+        | true -> "  Expected: " ++ expected
+        | false -> ""
+      in
+      let got_line =
+        match bytes_len received > 0 with
+        | true -> "  Received: " ++ received
+        | false -> ""
+      in
+      let rec keep_nonempty xs =
+        match xs with
+        | [] -> []
+        | h :: t ->
+            match bytes_len h > 0 with
+            | true -> h :: keep_nonempty t
+            | false -> keep_nonempty t
+      in
+      bytes_join "\n" (keep_nonempty [ loc; path_line; exp_line; got_line ])
+  | <"raw" | msg> -> msg
+  | _ -> ""
+
+-- --- 2. Lexer & Spanned S-Expression Reader ---
+
+def is_ws b =
+  b == 32 || b == 9 || b == 10 || b == 13
+
+def is_delim b =
+  is_ws b || b == 40 || b == 41 || b == 59 || b == 34
+
+def step_pos b i line col =
+  match b == 10 with
+  | true -> <"pos" | i + 1, line + 1, 1>
+  | false -> <"pos" | i + 1, line, col + 1>
+
+def skip_ws_comments s i0 l0 c0 =
+  let n = bytes_len s in
+  let rec skip_line i line col =
+    match i >= n with
+    | true -> <"pos" | i, line, col>
+    | false ->
+        let b = bytes_at s i in
+        match b == 10 with
+        | true -> <"pos" | i + 1, line + 1, 1>
+        | false -> skip_line (i + 1) line (col + 1)
+  in
+  let rec go i line col =
+    match i >= n with
+    | true -> <"pos" | i, line, col>
+    | false ->
+        let b = bytes_at s i in
+        match is_ws b with
+        | true ->
+            (match step_pos b i line col with
+             | <"pos" | ni, nl, nc> -> go ni nl nc)
+        | false ->
+            match b == 59 with
+            | true ->
+                (match skip_line (i + 1) line (col + 1) with
+                 | <"pos" | ni, nl, nc> -> go ni nl nc)
+            | false -> <"pos" | i, line, col>
+  in
+  go i0 l0 c0
+
+def scan_string s i0 l0 c0 =
+  let n = bytes_len s in
+  let sp = <"span" | l0, c0, i0> in
+  let rec go i line col acc =
+    match i >= n with
+    | true -> <"err" | diag_new <"some" | sp> "closing quote \"" "end of input">
+    | false ->
+        let b = bytes_at s i in
+        match b == 34 with
+        | true ->
+            <"ok" | <"spanned" | sp, <"string" | bytes_join "" (list_rev acc)>>, <"pos" | i + 1, line, col + 1>>
+        | false ->
+            match b == 92 with
+            | true ->
+                (match i + 1 >= n with
+                 | true -> <"err" | diag_new <"some" | <"span" | line, col, i>> "escape character" "end of input">
+                 | false ->
+                     let e = bytes_at s (i + 1) in
+                     let ch =
+                       match e with
+                       | 34 -> <"ok" | "\"">
+                       | 92 -> <"ok" | "\\">
+                       | 110 -> <"ok" | "\n">
+                       | 114 -> <"ok" | "\r">
+                       | 116 -> <"ok" | "\t">
+                       | _ -> <"err" | diag_new <"some" | <"span" | line, col, i>> "valid string escape" ("\\" ++ bytes_slice s (i + 1) 1)>
+                     in
+                     match ch with
+                     | <"ok" | esc> -> go (i + 2) line (col + 2) (esc :: acc)
+                     | err -> err)
+            | false ->
+                let chunk = bytes_slice s i 1 in
+                (match step_pos b i line col with
+                 | <"pos" | ni, nl, nc> -> go ni nl nc (chunk :: acc))
+  in
+  go (i0 + 1) l0 (c0 + 1) []
+
+def scan_atom s i0 l0 c0 =
+  let n = bytes_len s in
+  let sp = <"span" | l0, c0, i0> in
+  let rec go i col =
+    match i < n && not (is_delim (bytes_at s i)) with
+    | true -> go (i + 1) (col + 1)
+    | false -> <i, col>
+  in
+  match go i0 c0 with
+  | <j, c1> ->
+      <"ok" | <"spanned" | sp, <"atom" | bytes_slice s i0 (j - i0)>>, <"pos" | j, l0, c1>>
+
+def rec parse_one_spanned s i0 l0 c0 =
+  let n = bytes_len s in
+  let rec parse_list i1 l1 c1 open_sp acc =
+    match skip_ws_comments s i1 l1 c1 with
+    | <"pos" | i, line, col> ->
+        match i >= n with
+        | true -> <"err" | diag_new <"some" | open_sp> "closing )" "end of input">
+        | false ->
+            match bytes_at s i == 41 with
+            | true ->
+                <"ok" | <"spanned" | open_sp, <"list" | list_rev acc>>, <"pos" | i + 1, line, col + 1>>
+            | false ->
+                (match parse_one_spanned s i line col with
+                 | <"ok" | elem, <"pos" | ni, nl, nc>> -> parse_list ni nl nc open_sp (elem :: acc)
+                 | err -> err)
+  in
+  match skip_ws_comments s i0 l0 c0 with
+  | <"pos" | i, line, col> ->
+      match i >= n with
+      | true -> <"err" | diag_new <"some" | <"span" | line, col, i>> "S-expression" "end of input">
+      | false ->
+          let b = bytes_at s i in
+          match b == 40 with
+          | true -> parse_list (i + 1) line (col + 1) (<"span" | line, col, i>) []
+          | false ->
+              match b == 41 with
+              | true -> <"err" | diag_new <"some" | <"span" | line, col, i>> "S-expression" ")">
+              | false ->
+                  match b == 34 with
+                  | true -> scan_string s i line col
+                  | false -> scan_atom s i line col
+
+export def parse_sexps_spanned source =
+  let n = bytes_len source in
+  let rec go i line col acc =
+    match skip_ws_comments source i line col with
+    | <"pos" | j, l1, c1> ->
+        match j >= n with
+        | true -> <"ok" | list_rev acc>
+        | false ->
+            (match parse_one_spanned source j l1 c1 with
+             | <"ok" | elem, <"pos" | ni, nl, nc>> -> go ni nl nc (elem :: acc)
+             | err -> err)
+  in
+  go 0 1 1 []
+
+export def rec strip_spans node =
+  match node with
+  | <"spanned" | _, inner> -> strip_spans inner
+  | <"list" | xs> -> <"list" | list_map strip_spans xs>
+  | other -> other
+
+def skip_ws_fast s i0 =
+  let n = bytes_len s in
+  let rec skip_line i =
+    match i < n && bytes_at s i != 10 with
+    | true -> skip_line (i + 1)
+    | false -> i
+  in
+  let rec go i =
+    match i >= n with
+    | true -> i
+    | false ->
+        let b = bytes_at s i in
+        match is_ws b with
+        | true -> go (i + 1)
+        | false ->
+            match b == 59 with
+            | true -> go (skip_line (i + 1))
+            | false -> i
+  in
+  go i0
+
+def scan_string_fast s i0 =
+  let n = bytes_len s in
+  let rec go i acc =
+    match i >= n with
+    | true -> <"err" | "unclosed string literal">
+    | false ->
+        let b = bytes_at s i in
+        match b == 34 with
+        | true -> <"ok" | <"string" | bytes_join "" (list_rev acc)>, i + 1>
+        | false ->
+            match b == 92 with
+            | true ->
+                (match i + 1 >= n with
+                 | true -> <"err" | "unterminated string escape">
+                 | false ->
+                     let e = bytes_at s (i + 1) in
+                     let ch =
+                       match e with
+                       | 34 -> <"ok" | "\"">
+                       | 92 -> <"ok" | "\\">
+                       | 110 -> <"ok" | "\n">
+                       | 114 -> <"ok" | "\r">
+                       | 116 -> <"ok" | "\t">
+                       | _ -> <"err" | "invalid string escape">
+                     in
+                     match ch with
+                     | <"ok" | esc> -> go (i + 2) (esc :: acc)
+                     | err -> err)
+            | false -> go (i + 1) (bytes_slice s i 1 :: acc)
+  in
+  go (i0 + 1) []
+
+def scan_atom_fast s i0 =
+  let n = bytes_len s in
+  let rec go i =
+    match i < n && not (is_delim (bytes_at s i)) with
+    | true -> go (i + 1)
+    | false -> i
+  in
+  let j = go i0 in
+  <"ok" | <"atom" | bytes_slice s i0 (j - i0)>, j>
+
+def rec parse_one_fast s i0 =
+  let n = bytes_len s in
+  let rec parse_list i1 acc =
+    let i = skip_ws_fast s i1 in
+    match i >= n with
+    | true -> <"err" | "unclosed '('">
+    | false ->
+        match bytes_at s i == 41 with
+        | true -> <"ok" | <"list" | list_rev acc>, i + 1>
+        | false ->
+            (match parse_one_fast s i with
+             | <"ok" | elem, next_i> -> parse_list next_i (elem :: acc)
+             | err -> err)
+  in
+  let i = skip_ws_fast s i0 in
+  match i >= n with
+  | true -> <"err" | "unexpected EOF">
+  | false ->
+      let b = bytes_at s i in
+      match b == 40 with
+      | true -> parse_list (i + 1) []
+      | false ->
+          match b == 41 with
+          | true -> <"err" | "unexpected ')'">
+          | false ->
+              match b == 34 with
+              | true -> scan_string_fast s i
+              | false -> scan_atom_fast s i
+
+export def parse_sexps source =
+  let n = bytes_len source in
+  let rec go i acc =
+    let j = skip_ws_fast source i in
+    match j >= n with
+    | true -> <"ok" | list_rev acc>
+    | false ->
+        (match parse_one_fast source j with
+         | <"ok" | elem, next_i> -> go next_i (elem :: acc)
+         | err -> err)
+  in
+  go 0 []
+
+-- --- 3. Printer ---
+
+def escape_sexp_string s =
+  let n = bytes_len s in
+  let rec go i acc =
+    match i >= n with
+    | true -> "\"" ++ bytes_join "" (list_rev acc) ++ "\""
+    | false ->
+        let b = bytes_at s i in
+        let piece =
+          match b with
+          | 34 -> "\\\""
+          | 92 -> "\\\\"
+          | 10 -> "\\n"
+          | 13 -> "\\r"
+          | 9 -> "\\t"
+          | _ -> bytes_slice s i 1
+        in
+        go (i + 1) (piece :: acc)
+  in
+  go 0 []
+
+export def rec sexp_to_bytes node =
+  match sexp_unspan node with
+  | <"atom" | s> -> s
+  | <"string" | s> -> escape_sexp_string s
+  | <"list" | xs> -> "(" ++ bytes_join " " (list_map sexp_to_bytes xs) ++ ")"
+  | _ -> "()"
+
+-- --- 4. Destructuring Helpers ---
+
+export def sexp_as_atom node =
+  match sexp_unspan node with
+  | <"atom" | s> -> <"ok" | s>
+  | <"string" | s> -> <"ok" | s>
+  | _ -> <"err" | diag_at node "an atom" (sexp_to_bytes node)>
+
+export def sexp_as_list node =
+  match sexp_unspan node with
+  | <"list" | xs> -> <"ok" | xs>
+  | _ -> <"err" | diag_at node "a list (...)" (sexp_to_bytes node)>
+
+export def sexp_head_args node =
+  let? xs = sexp_as_list node in
+  match xs with
+  | h :: args ->
+      let? tag = sexp_as_atom h in
+      <"ok" | tag, args>
+  | [] -> <"err" | diag_at node "a non-empty list" "()">
+
+export def sexp_expect_head expected_tag node =
+  let? pair = sexp_head_args node in
+  match pair with
+  | <tag, args> ->
+      match tag == expected_tag with
+      | true -> <"ok" | args>
+      | false -> <"err" | diag_at node ("(" ++ expected_tag ++ " ...)") (sexp_to_bytes node)>

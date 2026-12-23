@@ -1,0 +1,68 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+vm=${1:-"$PWD/bin/tcvm"}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+cat > "$work/passing.tuna" <<'TUNA'
+export def result _ = 42
+
+spec result "A package with a passing check."
+  status implemented
+  caps []
+  accept "reports a passing case" = result <> == 42
+TUNA
+cat > "$work/mixed.tuna" <<'TUNA'
+export def result _ = 42
+
+def rec count_down n =
+  match n == 0 with
+  | true -> 0
+  | false -> count_down (n - 1)
+
+spec result "A package with mixed results."
+  status implemented
+  caps []
+  accept "a check before the failure" = result <> == 42
+  accept "a check that needs more fuel" = count_down 1000 == 0
+  accept [store] "a check requiring host capabilities" = result <> == 42
+  accept "a check after the failure" = result <> == 42
+TUNA
+
+for package in passing mixed; do
+  env -i "$vm" pack --no-stdlib --toolchain "$PWD/seed" "test/$package" 0.1.0 \
+    "$work/$package.tuna" "$work/$package.tpack" >/dev/null
+done
+
+env -i "$vm" verify "$work/passing.tpack" > "$work/stdout" 2> "$work/stderr"
+[[ $(cat "$work/stdout") =~ ^ok\ test/passing\ 0\.1\.0\ [0-9a-f]{64}$ ]]
+grep -Fx 'PASS reports a passing case' "$work/stderr"
+
+if env -i TCVM_VERIFY_FUEL=1000 "$vm" verify "$work/mixed.tpack" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected verification to fail' >&2
+  exit 1
+fi
+[[ ! -s $work/stdout ]]
+cat > "$work/expected" <<'OUT'
+PASS a check before the failure
+FAIL (fuel exhausted) a check that needs more fuel
+SKIP (requires capabilities) a check requiring host capabilities
+PASS a check after the failure
+OUT
+cmp "$work/expected" "$work/stderr"
+
+if env -i TCVM_VERIFY_FUEL=1 "$vm" verify "$work/passing.tpack" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected verification to exhaust its fuel' >&2
+  exit 1
+fi
+[[ ! -s $work/stdout ]]
+grep -Fx 'FAIL (fuel exhausted) reports a passing case' "$work/stderr"
+
+if env -i TCVM_SELFHOST_FUEL=1 "$vm" pack --no-stdlib --toolchain "$PWD/seed" \
+  test/low-fuel 0.1.0 "$work/passing.tuna" "$work/low-fuel.tpack" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected package compilation to exhaust its fuel' >&2
+  exit 1
+fi
+grep -Fx 'pack evaluation failed: fuel exhausted' "$work/stderr"
+echo 'Verifier diagnostics passed'

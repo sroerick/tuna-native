@@ -1,0 +1,74 @@
+-- core/elf: Pure-Tuna Linux x86-64 ELF64 executable builder (caps []).
+-- Produces standalone single-PT_LOAD ET_EXEC x86-64 ELF binaries directly from
+-- core/asm item lists, with zero-cost BSS space for heaps and flat arrays.
+
+import "core/asm" [u16_le, u32_le, u64_le, zero_bytes, asm_assemble, asm_find, asm_assemble_fast, asm_find_fast, rax, rdi, x_label, x_mov_imm64, x_syscall]
+
+export def elf_base_addr = 4194304   -- 0x400000
+export def elf_hdr_size  = 120       -- 64-byte Ehdr + 56-byte Phdr
+export def elf_code_addr = 4194424   -- 0x400078
+
+def elf64_ehdr entry =
+  "\x7fELF\x02\x01\x01\x00" ++ zero_bytes 8
+  ++ u16_le 2          -- ET_EXEC
+  ++ u16_le 62         -- EM_X86_64
+  ++ u32_le 1          -- EV_CURRENT
+  ++ u64_le entry      -- e_entry
+  ++ u64_le 64         -- e_phoff
+  ++ u64_le 0          -- e_shoff
+  ++ u32_le 0          -- e_flags
+  ++ u16_le 64         -- e_ehsize
+  ++ u16_le 56         -- e_phentsize
+  ++ u16_le 1          -- e_phnum
+  ++ u16_le 0          -- e_shentsize
+  ++ u16_le 0          -- e_shnum
+  ++ u16_le 0          -- e_shstrndx
+
+def elf64_phdr filesz memsz =
+  u32_le 1                 -- PT_LOAD
+  ++ u32_le 7              -- PF_R | PF_W | PF_X
+  ++ u64_le 0              -- p_offset
+  ++ u64_le elf_base_addr  -- p_vaddr
+  ++ u64_le elf_base_addr  -- p_paddr
+  ++ u64_le filesz         -- p_filesz
+  ++ u64_le memsz          -- p_memsz
+  ++ u64_le 4096           -- p_align
+
+export def elf_build items =
+  match asm_assemble elf_code_addr items with
+  | <"ok" | body, body_memsz, tbl> ->
+      let entry = asm_find tbl "_start" in
+      let filesz = elf_hdr_size + prim("bytes.len", body) in
+      let memsz = elf_hdr_size + body_memsz in
+      <"ok" | elf64_ehdr entry ++ elf64_phdr filesz memsz ++ body>
+  | err -> err
+
+export def elf_build_fast items =
+  match asm_assemble_fast elf_code_addr items with
+  | <"ok" | body, body_memsz, tbl> ->
+      let entry = asm_find_fast tbl "_start" in
+      let filesz = elf_hdr_size + prim("bytes.len", body) in
+      let memsz = elf_hdr_size + body_memsz in
+      <"ok" | elf64_ehdr entry ++ elf64_phdr filesz memsz ++ body>
+  | err -> err
+
+export def elf_exit_code code =
+  elf_build [
+    x_label "_start";
+    x_mov_imm64 rdi code;
+    x_mov_imm64 rax 60;
+    x_syscall
+  ]
+
+spec elf_build
+  "Builds valid single-PT_LOAD x86-64 ELF64 executables with exact 120-byte header."
+  status implemented
+  caps []
+  accept "ELF64 magic, class=64, machine=x86-64, and total size match" =
+    match elf_exit_code 42 with
+    | <"ok" | bin> ->
+        prim("bytes.slice", bin, 0, 4) == "\x7fELF"
+        && prim("bytes.at", bin, 4) == 2
+        && prim("bytes.at", bin, 18) == 62
+        && prim("bytes.len", bin) == 142
+    | _ -> false

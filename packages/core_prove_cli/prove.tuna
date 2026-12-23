@@ -1,0 +1,48 @@
+-- Native CLI entrypoint for `tuna prove` over `core/tpf`.
+import "core/std" [int_to_bytes, bytes_starts_with, bytes_slice_from, bytes_to_int]
+import "core/tpf" [verify_tpf]
+
+def rec format_proved items acc =
+  match items with
+  | [] -> acc
+  | <"proved" | name> :: rest -> format_proved rest (acc ++ name ++ "\n")
+  | _ :: rest -> format_proved rest acc
+
+export def prove_source src =
+  match verify_tpf src with
+  | <"ok" | count, proved> ->
+      "ok\n" ++ int_to_bytes count ++ "\n" ++ format_proved proved ""
+  | <"err" | who, msg> -> "error\n" ++ who ++ "\n" ++ msg
+  | _ -> "error\n<internal>\nunexpected verifier result"
+
+def read_chunks count =
+  let rec go i acc =
+    match i >= count with
+    | true -> acc
+    | false ->
+        let key = "TUNA_C_" ++ int_to_bytes i in
+        (match prim("host.env_get", key) with
+         | <true, chunk> -> go (i + 1) (acc ++ chunk)
+         | _ -> acc)
+  in
+  go 0 ""
+
+def load_input arg =
+  match bytes_starts_with "@chunks:" arg with
+  | true ->
+      (match bytes_to_int (bytes_slice_from arg 8) with
+       | <"some" | n> -> read_chunks n
+       | _ -> "")
+  | false -> arg
+
+export def main arg = prove_source (load_input arg)
+
+spec prove_source "Verify a .tpf proof script and format theorem results."
+  status implemented
+  caps []
+  accept "verifies a valid combinator theorem" =
+    prove_source "(theorem k-beta (forall (x y) (= ((k-node x) y) x)) (beta-k))"
+    == "ok\n1\nk-beta\n"
+  accept "rejects an invalid theorem" =
+    bytes_starts_with "error\nbogus\n"
+      (prove_source "(theorem bogus (forall (x y) (= (K x y) y)) (reduce))")

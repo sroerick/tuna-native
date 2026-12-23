@@ -1,0 +1,33 @@
+-- core/repl: Pure Tuna live REPL evaluator and CAS root persister.
+-- Uses tuna.compile + tree.step + store.put + store.cas_root with zero OCaml REPL logic.
+
+spec eval_and_persist
+  "Pure Tuna live REPL compiler, bounded tree.step evaluator, and atomic store.cas_root persister."
+  status implemented
+  caps [store, compile]
+  accept [store, compile] "evaluates expression and persists root in CAS" =
+    match eval_and_persist "repl/spec_test" "6 * 7" with
+    | <"ok" | h, 42> ->
+        (match prim("store.get_root", "repl/spec_test") with
+         | <true, rh> -> rh == h
+         | _          -> false)
+    | _ -> false
+  accept [store, compile] "surfaces syntax error loudly" =
+    match eval_and_persist "repl/spec_err" "1 +" with
+    | <"err" | _> -> true
+    | _           -> false
+
+export def eval_and_persist root_name src =
+  match prim("tuna.compile", "expr", src) with
+  | <true, thunk> ->
+      (match prim("tree.step", 1000000, thunk, <>) with
+       | <true, val> ->
+           let h = prim("store.put", val) in
+           let prev = prim("store.get_root", root_name) in
+           let swapped = prim("store.cas_root", root_name, prev, h) in
+           (match swapped with
+            | true  -> <"ok" | h, val>
+            | false -> <"err" | "cas_conflict">)
+       | _ -> <"err" | "eval_failed">)
+  | <false, err_msg> -> <"err" | err_msg>
+  | _                -> <"err" | "unexpected_compile_result">

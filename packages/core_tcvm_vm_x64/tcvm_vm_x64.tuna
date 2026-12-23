@@ -1,0 +1,2023 @@
+-- core/tcvm_vm_x64: Pure-Tuna x86-64 explicit-stack, fuel-bounded
+-- Tree-Calculus VM, 26 pure primitives, tree.step (<"vm"|...> & shorthand),
+-- and Pending(op, arg, k) suspension (caps []).
+
+import "core/std" [list_concat]
+import "core/asm" [
+  u64_le, asm_assemble_fast, asm_find_fast, asm_pack_items,
+  rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8, r9, r10, r11, r12, r13, r14, r15,
+  x_bytes, x_label, x_align,
+  x_mov32_rr, x_mov_imm64, x_mov_abs64, x_mov_rr, x_add_rr, x_sub_rr, x_imul_rr,
+  x_cqo, x_idiv_r, x_div_r, x_cmp_rr, x_cmp_ri, x_test_rr, x_test_ri,
+  x_add_ri, x_sub_ri, x_shl_ri, x_shr_ri, x_and_ri, x_and_rr, x_or_rr, x_or_ri,
+  x_xor_rr, x_not_r, x_shl_cl, x_shr_cl, x_sar_cl, x_neg_r,
+  x_push, x_pop, x_load_disp, x_store_disp, x_load_sib8, x_store_sib8,
+  x_load_u8_sib1, x_store_u8_sib1, x_load_u8_disp,
+  x_jmp, x_jz, x_jnz, x_jl, x_jge, x_jg, x_jle, x_jb, x_jae, x_ja, x_jbe,
+  x_call, x_ret, x_jmp_r, x_call_r
+]
+import "core/tcvm_heap_x64" [
+  vm_off_nodes, vm_off_top, vm_off_ints, vm_off_b_off, vm_off_b_len, vm_off_b_buf,
+  vm_off_stack, vm_off_k_cap, vm_off_sp, vm_off_reg_f, vm_off_reg_x,
+  vm_off_reg_deliver, vm_off_pending_op, vm_off_pending_arg, vm_off_fuel,
+  vm_off_steps, vm_off_status, vm_off_dirty, vm_off_gc_thresh,
+  vm_off_err_ptr, vm_off_err_len, vm_off_res_h,
+  tag_leaf, tag_stem, tag_fork, tag_ext, mask30,
+  ext_prim, ext_int, ext_bytes, ext_jet,
+  vm_off_no_jets,
+  status_running, status_normal, status_pending, status_fuel_exhausted,
+  status_stack_overflow, status_trapped,
+  k_go, k_stem_first, k_stem_second, k_fork_after_first
+]
+
+-- ── Pure Primitives & Error Messages ────────────────────────────────────────
+
+def vm_rodata = asm_pack_items [
+  x_label "_err_div0";      x_bytes "int.div: division by zero";
+  x_label "_err_mod0";      x_bytes "int.mod: division by zero";
+  x_label "_err_neg_shift"; x_bytes "int shift: negative shift";
+  x_label "_err_pair";      x_bytes "expected Fork pair argument";
+  x_label "_err_int";       x_bytes "expected PackInt argument";
+  x_label "_err_bytes";     x_bytes "expected PackBytes argument";
+  x_label "_err_stk";       x_bytes "stack overflow";
+  x_label "_err_vm_shape";  x_bytes "vm.of_heap: expected <\"vm\" | ...> rose tree";
+  x_label "_str_vm";        x_bytes "vm";
+  x_label "_str_run";       x_bytes "run";
+  x_label "_str_deliver";   x_bytes "deliver";
+  x_label "_str_normal";    x_bytes "normal";
+  x_label "_str_pending";   x_bytes "pending";
+  x_label "_str_trapped";   x_bytes "trapped";
+  x_label "_str_overflow";  x_bytes "overflow";
+  x_label "_str_kgo";       x_bytes "k_go";
+  x_label "_str_ks1";       x_bytes "k_stem1";
+  x_label "_str_ks2";       x_bytes "k_stem2";
+  x_label "_str_kfk";       x_bytes "k_fork";
+  x_label "_str_some";      x_bytes "some";
+  x_label "_str_none";      x_bytes "none"
+]
+
+def vm_set_err lbl len = [
+  x_mov_abs64 rax lbl;
+  x_store_disp r15 vm_off_err_ptr rax;
+  x_mov_imm64 rax len;
+  x_store_disp r15 vm_off_err_len rax;
+  x_mov_imm64 rax (-1)
+]
+
+-- ── Pure Primitives 0..25 (excluding tree.step=3 handled in _vm_drive) ──────
+
+def vm_pure_prims_int = asm_pack_items [
+  -- _prim_int_arith(rdi = pid, rsi = arg) -> rax = res_h | -1
+  x_label "_prim_int_arith";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_rr r12 rdi;                    -- pid
+  x_mov_rr rdi rsi;
+  x_call "_vm_unpack_pair";            -- rax=ah, rdx=bh, rcx=ok
+  x_test_rr rcx rcx;
+  x_jz "_pia_err_pair";
+  x_mov_rr r13 rdx;                    -- bh
+  x_mov_rr rdi rax;
+  x_call "_vm_coerce_int64";           -- rax=a, rdx=ok
+  x_test_rr rdx rdx;
+  x_jz "_pia_err_int";
+  x_mov_rr rbx rax;                    -- a
+  x_mov_rr rdi r13;
+  x_call "_vm_coerce_int64";           -- rax=b, rdx=ok
+  x_test_rr rdx rdx;
+  x_jz "_pia_err_int";
+  x_mov_rr rcx rax;                    -- rbx=a, rcx=b
+
+  x_cmp_ri r12 11; x_jnz "_pia_sub";
+  x_add_rr rbx rcx; x_mov_rr rdi rbx; x_jmp "_pia_alloc";
+  x_label "_pia_sub";
+  x_cmp_ri r12 12; x_jnz "_pia_mul";
+  x_sub_rr rbx rcx; x_mov_rr rdi rbx; x_jmp "_pia_alloc";
+  x_label "_pia_mul";
+  x_cmp_ri r12 13; x_jnz "_pia_div";
+  x_imul_rr rbx rcx; x_mov_rr rdi rbx; x_jmp "_pia_alloc";
+  x_label "_pia_div";
+  x_cmp_ri r12 14; x_jnz "_pia_mod";
+  x_test_rr rcx rcx; x_jz "_pia_err_div0";
+  x_cmp_ri rcx (-1); x_jnz "_pia_do_div";
+  x_neg_r rbx; x_mov_rr rdi rbx; x_jmp "_pia_alloc";
+  x_label "_pia_do_div";
+  x_mov_rr rax rbx; x_cqo; x_idiv_r rcx; x_mov_rr rdi rax; x_jmp "_pia_alloc";
+  x_label "_pia_mod";
+  x_cmp_ri r12 15; x_jnz "_pia_cmp";
+  x_test_rr rcx rcx; x_jz "_pia_err_mod0";
+  x_cmp_ri rcx (-1); x_jnz "_pia_do_mod";
+  x_mov_imm64 rdi 0; x_jmp "_pia_alloc";
+  x_label "_pia_do_mod";
+  x_mov_rr rax rbx; x_cqo; x_idiv_r rcx; x_mov_rr rdi rdx; x_jmp "_pia_alloc";
+  x_label "_pia_cmp";
+  x_cmp_ri r12 16; x_jnz "_pia_band";
+  x_mov_imm64 rdi 0;
+  x_cmp_rr rbx rcx;
+  x_jz "_pia_alloc";
+  x_jl "_pia_lt";
+  x_mov_imm64 rdi 1; x_jmp "_pia_alloc";
+  x_label "_pia_lt";
+  x_mov_imm64 rdi (-1); x_jmp "_pia_alloc";
+  x_label "_pia_band";
+  x_cmp_ri r12 19; x_jnz "_pia_bor";
+  x_and_rr rbx rcx; x_mov_rr rdi rbx; x_jmp "_pia_alloc";
+  x_label "_pia_bor";
+  x_cmp_ri r12 20; x_jnz "_pia_bxor";
+  x_or_rr rbx rcx; x_mov_rr rdi rbx; x_jmp "_pia_alloc";
+  x_label "_pia_bxor";
+  x_cmp_ri r12 21; x_jnz "_pia_shl";
+  x_xor_rr rbx rcx; x_mov_rr rdi rbx; x_jmp "_pia_alloc";
+  x_label "_pia_shl";
+  x_cmp_ri r12 23; x_jnz "_pia_shr";
+  x_cmp_ri rcx 0; x_jl "_pia_err_shift";
+  x_cmp_ri rcx 64; x_jge "_pia_zero";
+  x_shl_cl rbx; x_mov_rr rdi rbx; x_jmp "_pia_alloc";
+  x_label "_pia_shr";
+  x_cmp_ri r12 24; x_jnz "_pia_ashr";
+  x_cmp_ri rcx 0; x_jl "_pia_err_shift";
+  x_cmp_ri rcx 64; x_jge "_pia_zero";
+  x_shr_cl rbx; x_mov_rr rdi rbx; x_jmp "_pia_alloc";
+  x_label "_pia_ashr";
+  x_cmp_ri rcx 0; x_jl "_pia_err_shift";
+  x_cmp_ri rcx 64; x_jl "_pia_do_ashr";
+  x_cmp_ri rbx 0; x_jl "_pia_neg1";
+  x_label "_pia_zero";
+  x_mov_imm64 rdi 0; x_jmp "_pia_alloc";
+  x_label "_pia_neg1";
+  x_mov_imm64 rdi (-1); x_jmp "_pia_alloc";
+  x_label "_pia_do_ashr";
+  x_sar_cl rbx; x_mov_rr rdi rbx;
+  x_label "_pia_alloc";
+  x_call "_vm_alloc_int";
+  x_pop r13; x_pop r12; x_pop rbx;
+  x_ret;
+
+  x_label "_pia_err_shift";
+  x_mov_abs64 rax "_err_neg_shift"; x_store_disp r15 vm_off_err_ptr rax;
+  x_mov_imm64 rax 25; x_store_disp r15 vm_off_err_len rax;
+  x_mov_imm64 rax (-1); x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _prim_int_bnot(rdi = arg) -> rax = res_h | -1
+  x_label "_prim_int_bnot";
+  x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx;
+  x_jz "_pibn_err";
+  x_not_r rax;
+  x_mov_rr rdi rax;
+  x_jmp "_vm_alloc_int";
+  x_label "_pibn_err";
+  x_mov_abs64 rax "_err_int"; x_store_disp r15 vm_off_err_ptr rax;
+  x_mov_imm64 rax 25; x_store_disp r15 vm_off_err_len rax;
+  x_mov_imm64 rax (-1);
+  x_ret;
+
+  x_label "_pia_err_pair";
+  x_mov_abs64 rax "_err_pair"; x_store_disp r15 vm_off_err_ptr rax;
+  x_mov_imm64 rax 27; x_store_disp r15 vm_off_err_len rax;
+  x_mov_imm64 rax (-1); x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_pia_err_int";
+  x_mov_abs64 rax "_err_int"; x_store_disp r15 vm_off_err_ptr rax;
+  x_mov_imm64 rax 25; x_store_disp r15 vm_off_err_len rax;
+  x_mov_imm64 rax (-1); x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_pia_err_div0";
+  x_mov_abs64 rax "_err_div0"; x_store_disp r15 vm_off_err_ptr rax;
+  x_mov_imm64 rax 25; x_store_disp r15 vm_off_err_len rax;
+  x_mov_imm64 rax (-1); x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_pia_err_mod0";
+  x_mov_abs64 rax "_err_mod0"; x_store_disp r15 vm_off_err_ptr rax;
+  x_mov_imm64 rax 25; x_store_disp r15 vm_off_err_len rax;
+  x_mov_imm64 rax (-1); x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _prim_int_to_bytes(rdi = arg) -> rax = res_h | -1
+  x_label "_prim_int_to_bytes";
+  x_push rbx; x_push r12;
+  x_sub_ri rsp 32;
+  x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx;
+  x_jz "_pitb_err";
+  x_mov_imm64 rbx 0;                   -- is_neg
+  x_cmp_ri rax 0;
+  x_jge "_pitb_pos";
+  x_mov_imm64 rbx 1;
+  x_neg_r rax;                         -- works for INT64_MIN too with unsigned div!
+  x_label "_pitb_pos";
+  x_mov_imm64 r12 32;                  -- cursor from end of stack buf
+  x_mov_imm64 rcx 10;
+  x_label "_pitb_loop";
+  x_sub_ri r12 1;
+  x_mov_imm64 rdx 0;
+  x_div_r rcx;                         -- unsigned rdx:rax / 10
+  x_add_ri rdx 48;
+  x_store_u8_sib1 rsp r12 rdx;
+  x_test_rr rax rax;
+  x_jnz "_pitb_loop";
+  x_test_rr rbx rbx;
+  x_jz "_pitb_copy";
+  x_sub_ri r12 1;
+  x_mov_imm64 rdx 45;
+  x_store_u8_sib1 rsp r12 rdx;
+  x_label "_pitb_copy";
+  x_mov_rr rdi rsp; x_add_rr rdi r12;
+  x_mov_imm64 rsi 32; x_sub_rr rsi r12;
+  x_call "_vm_alloc_bytes_copy";
+  x_add_ri rsp 32;
+  x_pop r12; x_pop rbx;
+  x_ret;
+  x_label "_pitb_err";
+  x_mov_abs64 rax "_err_int"; x_store_disp r15 vm_off_err_ptr rax;
+  x_mov_imm64 rax 25; x_store_disp r15 vm_off_err_len rax;
+  x_mov_imm64 rax (-1);
+  x_add_ri rsp 32;
+  x_pop r12; x_pop rbx;
+  x_ret;
+
+  -- _prim_bytes_to_int(rdi = arg) -> rax = res_h | -1
+  x_label "_prim_bytes_to_int";
+  x_push rbx; x_push r12; x_push r13;
+  x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx;
+  x_jz "_pbti_err";
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r12 r8 rax; -- off
+  x_load_disp r9 r15 vm_off_b_len; x_load_sib8 r13 r9 rax; -- len
+  x_load_disp r8 r15 vm_off_b_buf;
+  x_add_rr r12 r8;                     -- ptr
+  x_mov_imm64 rcx 0;                   -- i
+  x_label "_pbti_trim_l";
+  x_cmp_rr rcx r13; x_jge "_pbti_none";
+  x_load_u8_sib1 rax r12 rcx;
+  x_cmp_ri rax 32; x_jz "_pbti_tl_next";
+  x_cmp_ri rax 9; x_jz "_pbti_tl_next";
+  x_cmp_ri rax 10; x_jz "_pbti_tl_next";
+  x_cmp_ri rax 13; x_jz "_pbti_tl_next";
+  x_cmp_ri rax 12; x_jz "_pbti_tl_next";
+  x_jmp "_pbti_trim_r";
+  x_label "_pbti_tl_next";
+  x_add_ri rcx 1;
+  x_jmp "_pbti_trim_l";
+  x_label "_pbti_trim_r";
+  x_cmp_rr r13 rcx; x_jle "_pbti_none";
+  x_mov_rr rdx r13; x_sub_ri rdx 1;
+  x_load_u8_sib1 rax r12 rdx;
+  x_cmp_ri rax 32; x_jz "_pbti_tr_next";
+  x_cmp_ri rax 9; x_jz "_pbti_tr_next";
+  x_cmp_ri rax 10; x_jz "_pbti_tr_next";
+  x_cmp_ri rax 13; x_jz "_pbti_tr_next";
+  x_cmp_ri rax 12; x_jz "_pbti_tr_next";
+  x_jmp "_pbti_sign";
+  x_label "_pbti_tr_next";
+  x_sub_ri r13 1;
+  x_jmp "_pbti_trim_r";
+  x_label "_pbti_sign";
+  x_mov_imm64 rbx 0;                   -- is_neg
+  x_load_u8_sib1 rax r12 rcx;
+  x_cmp_ri rax 45; x_jnz "_pbti_plus"; -- '-'
+  x_mov_imm64 rbx 1; x_add_ri rcx 1; x_jmp "_pbti_digits";
+  x_label "_pbti_plus";
+  x_cmp_ri rax 43; x_jnz "_pbti_digits"; -- '+'
+  x_add_ri rcx 1;
+  x_label "_pbti_digits";
+  x_cmp_rr rcx r13; x_jge "_pbti_none";
+  x_mov_imm64 r9 0;                    -- acc
+  x_label "_pbti_dloop";
+  x_cmp_rr rcx r13; x_jge "_pbti_ok";
+  x_load_u8_sib1 rax r12 rcx;
+  x_cmp_ri rax 48; x_jl "_pbti_none";
+  x_cmp_ri rax 57; x_jg "_pbti_none";
+  x_sub_ri rax 48;
+  x_mov_imm64 r10 10; x_imul_rr r9 r10;
+  x_add_rr r9 rax;
+  x_add_ri rcx 1;
+  x_jmp "_pbti_dloop";
+  x_label "_pbti_ok";
+  x_test_rr rbx rbx; x_jz "_pbti_wrap";
+  x_neg_r r9;
+  x_label "_pbti_wrap";
+  x_mov_rr rdi r9;
+  x_call "_vm_alloc_int";
+  x_mov_imm64 rdi 1; x_mov_rr rsi rax;
+  x_call "_vm_alloc_fork";
+  x_pop r13; x_pop r12; x_pop rbx;
+  x_ret;
+  x_label "_pbti_none";
+  x_mov_imm64 rax 0;
+  x_pop r13; x_pop r12; x_pop rbx;
+  x_ret;
+  x_label "_pbti_err";
+  x_mov_abs64 rax "_err_bytes"; x_store_disp r15 vm_off_err_ptr rax;
+  x_mov_imm64 rax 27; x_store_disp r15 vm_off_err_len rax;
+  x_mov_imm64 rax (-1);
+  x_pop r13; x_pop r12; x_pop rbx;
+  x_ret
+]
+
+def vm_pure_prims_bytes = asm_pack_items [
+  -- _prim_bytes_op(rdi = pid, rsi = arg) -> rax = res_h | -1
+  x_label "_prim_bytes_op";
+  x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14;
+  x_mov_rr r12 rdi;                    -- pid
+  x_mov_rr r13 rsi;                    -- arg
+
+  x_cmp_ri r12 4; x_jnz "_pbo_slice";  -- bytes.len
+  x_mov_rr rdi r13;
+  x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_pbo_err_bytes";
+  x_load_disp r8 r15 vm_off_b_len;
+  x_load_sib8 rdi r8 rax;
+  x_call "_vm_alloc_int";
+  x_jmp "_pbo_ret";
+
+  x_label "_pbo_slice";
+  x_cmp_ri r12 5; x_jnz "_pbo_at";     -- bytes.slice(b, start, len)
+  x_mov_rr rdi r13; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_pbo_err_pair";
+  x_mov_rr rbx rax;                    -- bh
+  x_mov_rr rdi rdx; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_pbo_err_pair";
+  x_mov_rr rbp rax;                    -- sh
+  x_mov_rr r14 rdx;                    -- lh
+  x_mov_rr rdi rbx; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_pbo_err_bytes";
+  x_mov_rr rbx rax;                    -- b_idx
+  x_mov_rr rdi rbp; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_pbo_err_int";
+  x_mov_rr rbp rax;                    -- start
+  x_mov_rr rdi r14; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_pbo_err_int";
+  x_mov_rr rdi rbx; x_mov_rr rsi rbp; x_mov_rr rdx rax;
+  x_call "_vm_alloc_bytes_subslice";
+  x_jmp "_pbo_ret";
+
+  x_label "_pbo_at";
+  x_cmp_ri r12 6; x_jnz "_pbo_find";   -- bytes.at(b, i)
+  x_mov_rr rdi r13; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_pbo_err_pair";
+  x_mov_rr rbx rax; x_mov_rr rbp rdx;
+  x_mov_rr rdi rbx; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_pbo_err_bytes";
+  x_mov_rr rbx rax;
+  x_mov_rr rdi rbp; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_pbo_err_int";
+  x_load_disp r8 r15 vm_off_b_len;
+  x_load_sib8 rcx r8 rbx;
+  x_cmp_ri rax 0; x_jl "_pbo_at_oob";
+  x_cmp_rr rax rcx; x_jge "_pbo_at_oob";
+  x_load_disp r9 r15 vm_off_b_off;
+  x_load_sib8 rdx r9 rbx;
+  x_add_rr rdx rax;
+  x_load_disp r10 r15 vm_off_b_buf;
+  x_load_u8_sib1 rdi r10 rdx;
+  x_call "_vm_alloc_int";
+  x_jmp "_pbo_ret";
+  x_label "_pbo_at_oob";
+  x_mov_imm64 rdi (-1);
+  x_call "_vm_alloc_int";
+  x_jmp "_pbo_ret";
+
+  x_label "_pbo_find";
+  x_cmp_ri r12 7; x_jnz "_pbo_concat"; -- bytes.find(hay, needle)
+  x_mov_rr rdi r13; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_pbo_err_pair";
+  x_mov_rr rbx rax; x_mov_rr rbp rdx;
+  x_mov_rr rdi rbx; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_pbo_err_bytes";
+  x_mov_rr rbx rax;                    -- hi
+  x_mov_rr rdi rbp; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_pbo_err_bytes";
+  x_mov_rr rbp rax;                    -- ni
+  x_load_disp r8 r15 vm_off_b_len;
+  x_load_sib8 r10 r8 rbx;              -- h_len
+  x_load_sib8 r11 r8 rbp;              -- n_len
+  x_test_rr r11 r11; x_jz "_pbf_zero";
+  x_cmp_rr r11 r10; x_jg "_pbf_neg";
+  x_load_disp r9 r15 vm_off_b_off;
+  x_load_sib8 r12 r9 rbx;              -- h_off
+  x_load_sib8 r13 r9 rbp;              -- n_off
+  x_load_disp r8 r15 vm_off_b_buf;
+  x_add_rr r12 r8;                     -- h_ptr
+  x_add_rr r13 r8;                     -- n_ptr
+  x_sub_rr r10 r11;                    -- limit = h_len - n_len
+  x_load_u8_disp rdx r13 0;            -- first byte
+  x_mov_imm64 rcx 0;                   -- i
+  x_label "_pbf_scan";
+  x_cmp_rr rcx r10; x_jg "_pbf_neg";
+  x_load_u8_sib1 rax r12 rcx;
+  x_cmp_rr rax rdx; x_jnz "_pbf_next";
+  x_mov_imm64 r9 1;                    -- j
+  x_label "_pbf_eq";
+  x_cmp_rr r9 r11; x_jge "_pbf_found";
+  x_mov_rr r14 rcx; x_add_rr r14 r9;
+  x_load_u8_sib1 rax r12 r14;
+  x_load_u8_sib1 r8 r13 r9;
+  x_cmp_rr rax r8; x_jnz "_pbf_next";
+  x_add_ri r9 1;
+  x_jmp "_pbf_eq";
+  x_label "_pbf_next";
+  x_add_ri rcx 1;
+  x_jmp "_pbf_scan";
+  x_label "_pbf_found";
+  x_mov_rr rdi rcx; x_call "_vm_alloc_int"; x_jmp "_pbo_ret";
+  x_label "_pbf_zero";
+  x_mov_imm64 rdi 0; x_call "_vm_alloc_int"; x_jmp "_pbo_ret";
+  x_label "_pbf_neg";
+  x_mov_imm64 rdi (-1); x_call "_vm_alloc_int"; x_jmp "_pbo_ret";
+
+  x_label "_pbo_concat";
+  x_cmp_ri r12 8; x_jnz "_pbo_eq";     -- bytes.concat
+  x_mov_rr rdi r13; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_pbo_err_pair";
+  x_mov_rr rbx rax; x_mov_rr rbp rdx;
+  x_mov_rr rdi rbx; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_pbo_err_bytes";
+  x_mov_rr rbx rax;
+  x_mov_rr rdi rbp; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_pbo_err_bytes";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax;
+  x_call "_vm_alloc_bytes_concat";
+  x_jmp "_pbo_ret";
+
+  x_label "_pbo_eq";
+  x_cmp_ri r12 9; x_jnz "_pbo_sha";    -- bytes.eq
+  x_mov_rr rdi r13; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_pbo_err_pair";
+  x_mov_rr rbx rax; x_mov_rr rbp rdx;
+  x_mov_rr rdi rbx; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_pbo_err_bytes";
+  x_mov_rr rbx rax;
+  x_mov_rr rdi rbp; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_pbo_err_bytes";
+  x_mov_rr rbp rax;
+  x_load_disp r8 r15 vm_off_b_len;
+  x_load_sib8 r9 r8 rbx;
+  x_load_sib8 r10 r8 rbp;
+  x_cmp_rr r9 r10; x_jnz "_pbeq_no";
+  x_load_disp r11 r15 vm_off_b_off;
+  x_load_sib8 rdi r11 rbx;
+  x_load_sib8 rsi r11 rbp;
+  x_load_disp r8 r15 vm_off_b_buf;
+  x_add_rr rdi r8; x_add_rr rsi r8;
+  x_mov_rr rdx r9;
+  x_call "_memeq_bytes";
+  x_jmp "_pbo_ret";                    -- rax is already 0 or 1!
+  x_label "_pbeq_no";
+  x_mov_imm64 rax 0;
+  x_jmp "_pbo_ret";
+
+  x_label "_pbo_sha";
+  -- bytes.sha256 (pid == 10)
+  x_mov_rr rdi r13; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_pbo_err_bytes";
+  x_sub_ri rsp 96;                     -- [0..31]=raw32, [32..95]=hex64
+  x_load_disp r8 r15 vm_off_b_off;
+  x_load_disp r9 r15 vm_off_b_len;
+  x_load_sib8 rdi r8 rax;
+  x_load_sib8 rsi r9 rax;
+  x_load_disp r10 r15 vm_off_b_buf;
+  x_add_rr rdi r10;
+  x_mov_rr rdx rsp;
+  x_call "_rt_sha256_buf";
+  x_mov_rr rdi rsp;
+  x_mov_rr rsi rsp; x_add_ri rsi 32;
+  x_call "_rt_sha256_to_hex";
+  x_mov_rr rdi rsp; x_add_ri rdi 32;
+  x_mov_imm64 rsi 64;
+  x_call "_vm_alloc_bytes_copy";
+  x_add_ri rsp 96;
+  x_jmp "_pbo_ret";
+
+  x_label "_pbo_err_pair";
+  x_mov_abs64 rax "_err_pair"; x_store_disp r15 vm_off_err_ptr rax;
+  x_mov_imm64 rax 27; x_store_disp r15 vm_off_err_len rax;
+  x_mov_imm64 rax (-1); x_jmp "_pbo_ret";
+  x_label "_pbo_err_int";
+  x_mov_abs64 rax "_err_int"; x_store_disp r15 vm_off_err_ptr rax;
+  x_mov_imm64 rax 25; x_store_disp r15 vm_off_err_len rax;
+  x_mov_imm64 rax (-1); x_jmp "_pbo_ret";
+  x_label "_pbo_err_bytes";
+  x_mov_abs64 rax "_err_bytes"; x_store_disp r15 vm_off_err_ptr rax;
+  x_mov_imm64 rax 27; x_store_disp r15 vm_off_err_len rax;
+  x_mov_imm64 rax (-1);
+
+  x_label "_pbo_ret";
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx;
+  x_ret
+]
+
+-- ── VM Rose-Tree State Projection & Hydration (tree.step <"vm"|...>) ─────────
+
+def vm_tree_state_code = asm_pack_items [
+  -- Helper: _vm_rose_h(rdi = tag_ptr, rsi = tag_len, rdx = list_h) -> rax = handle
+  x_label "_vm_rose_h";
+  x_push rbx;
+  x_mov_rr rbx rdx;
+  x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdi rax; x_mov_rr rsi rbx;
+  x_call "_vm_alloc_fork";
+  x_pop rbx;
+  x_ret;
+
+  -- Helper: _vm_is_vm_tag(rdi = handle) -> rax = 1/0
+  x_label "_vm_is_vm_tag";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 r9 r8 rdi;
+  x_mov_rr rcx r9; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_fork; x_jnz "_ivt_no";
+  x_mov_rr rdi r9; x_shr_ri rdi 2; x_and_ri rdi mask30;
+  x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_ivt_no";
+  x_load_disp r8 r15 vm_off_b_len;
+  x_load_sib8 rcx r8 rax;
+  x_cmp_ri rcx 2; x_jnz "_ivt_no";
+  x_load_disp r9 r15 vm_off_b_off;
+  x_load_sib8 rdi r9 rax;
+  x_load_disp r10 r15 vm_off_b_buf;
+  x_add_rr rdi r10;
+  x_mov_abs64 rsi "_str_vm";
+  x_mov_imm64 rdx 2;
+  x_call "_memeq_bytes";
+  x_ret;
+  x_label "_ivt_no";
+  x_mov_imm64 rax 0;
+  x_ret;
+
+  -- _vm_to_heap(rdi = dst_vm, rsi = src_vm) -> rax = root_h in dst_vm
+  x_label "_vm_to_heap";
+  x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14; x_push r15;
+  x_mov_rr r15 rdi;                    -- r15 = dst_vm
+  x_mov_rr r12 rsi;                    -- r12 = src_vm
+
+  -- Build stack_h from bottom (0) to top (sp-1)
+  x_mov_imm64 rbx 0;                   -- stack_h acc = Leaf
+  x_mov_imm64 r13 0;                   -- i
+  x_label "_vth_stk";
+  x_load_disp rcx r12 vm_off_sp;
+  x_cmp_rr r13 rcx;
+  x_jge "_vth_stk_done";
+  x_load_disp r8 r12 vm_off_stack;
+  x_load_sib8 r14 r8 r13;              -- kw
+  x_mov_rr rdx r14; x_shr_ri rdx 2; x_and_ri rdx mask30;
+  x_mov_rr rdi r12; x_mov_rr rsi r15;
+  x_call "_vm_copy_tree";
+  x_mov_rr rbp rax;                    -- cp(a)
+  x_mov_rr rcx r14; x_and_ri rcx 3;
+  x_cmp_ri rcx k_stem_first;
+  x_jnz "_vth_stk_1arg";
+  -- k_stem1(cp a, cp b)
+  x_mov_rr rdi r12; x_mov_rr rsi r15;
+  x_mov_rr rdx r14; x_shr_ri rdx 32;
+  x_call "_vm_copy_tree";
+  x_mov_rr rdi rax; x_mov_imm64 rsi 0;
+  x_call "_vm_alloc_fork";             -- [cp b]
+  x_mov_rr rdi rbp; x_mov_rr rsi rax;
+  x_call "_vm_alloc_fork";             -- [cp a; cp b]
+  x_mov_abs64 rdi "_str_ks1"; x_mov_imm64 rsi 7; x_mov_rr rdx rax;
+  x_call "_vm_rose_h";
+  x_jmp "_vth_stk_push";
+  x_label "_vth_stk_1arg";
+  x_push rcx;
+  x_mov_rr rdi rbp; x_mov_imm64 rsi 0;
+  x_call "_vm_alloc_fork";
+  x_pop rcx;
+  x_mov_rr rdx rax;
+  x_cmp_ri rcx k_go; x_jnz "_vth_chk_ks2";
+  x_mov_abs64 rdi "_str_kgo"; x_mov_imm64 rsi 4; x_jmp "_vth_mk_frame";
+  x_label "_vth_chk_ks2";
+  x_cmp_ri rcx k_stem_second; x_jnz "_vth_kfk";
+  x_mov_abs64 rdi "_str_ks2"; x_mov_imm64 rsi 7; x_jmp "_vth_mk_frame";
+  x_label "_vth_kfk";
+  x_mov_abs64 rdi "_str_kfk"; x_mov_imm64 rsi 6;
+  x_label "_vth_mk_frame";
+  x_call "_vm_rose_h";
+  x_label "_vth_stk_push";
+  x_mov_rr rdi rax; x_mov_rr rsi rbx;
+  x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_add_ri r13 1;
+  x_jmp "_vth_stk";
+  x_label "_vth_stk_done";
+
+  -- dirty_h
+  x_load_disp rax r12 vm_off_dirty;
+  x_test_rr rax rax;
+  x_jz "_vth_clean";
+  x_mov_imm64 rdi 1; x_jmp "_vth_dirty_ok";
+  x_label "_vth_clean";
+  x_mov_imm64 rdi 0;
+  x_label "_vth_dirty_ok";
+  x_mov_imm64 rsi 0;
+  x_call "_vm_alloc_fork";             -- [dirty_h]
+  x_mov_rr rdi rbx;
+  x_mov_rr rsi rax;
+  x_call "_vm_alloc_fork";             -- [stack_h; dirty_h]
+  x_mov_rr rbx rax;
+
+  -- Determine mode, ctrl_a, ctrl_b
+  x_load_disp rax r12 vm_off_status;
+  x_cmp_ri rax status_normal; x_jnz "_vth_not_norm";
+  x_mov_rr rdi r12; x_mov_rr rsi r15; x_load_disp rdx r12 vm_off_res_h;
+  x_call "_vm_copy_tree";
+  x_mov_rr r13 rax; x_mov_imm64 r14 0;
+  x_mov_abs64 rbp "_str_normal"; x_mov_imm64 rdx 6;
+  x_jmp "_vth_pack";
+
+  x_label "_vth_not_norm";
+  x_cmp_ri rax status_pending; x_jnz "_vth_not_pend";
+  x_push r15; x_mov_rr r15 r12;
+  x_load_disp rdi r12 vm_off_pending_op; x_call "_vm_prim_name";
+  x_pop r15;
+  x_mov_rr rdi rax; x_mov_rr rsi rdx; x_call "_vm_alloc_bytes_copy";
+  x_mov_rr r13 rax;
+  x_mov_rr rdi r12; x_mov_rr rsi r15; x_load_disp rdx r12 vm_off_pending_arg;
+  x_call "_vm_copy_tree";
+  x_mov_rr r14 rax;
+  x_mov_abs64 rbp "_str_pending"; x_mov_imm64 rdx 7;
+  x_jmp "_vth_pack";
+
+  x_label "_vth_not_pend";
+  x_cmp_ri rax status_trapped; x_jnz "_vth_not_trap";
+  x_load_disp rdi r12 vm_off_err_ptr; x_load_disp rsi r12 vm_off_err_len;
+  x_call "_vm_alloc_bytes_copy";
+  x_mov_rr r13 rax; x_mov_imm64 r14 0;
+  x_mov_abs64 rbp "_str_trapped"; x_mov_imm64 rdx 7;
+  x_jmp "_vth_pack";
+
+  x_label "_vth_not_trap";
+  x_cmp_ri rax status_stack_overflow; x_jnz "_vth_running";
+  x_mov_rr rdi r12; x_mov_rr rsi r15; x_load_disp rdx r12 vm_off_reg_f;
+  x_call "_vm_copy_tree"; x_mov_rr r13 rax;
+  x_mov_rr rdi r12; x_mov_rr rsi r15; x_load_disp rdx r12 vm_off_reg_x;
+  x_call "_vm_copy_tree"; x_mov_rr r14 rax;
+  x_mov_abs64 rbp "_str_overflow"; x_mov_imm64 rdx 8;
+  x_jmp "_vth_pack";
+
+  x_label "_vth_running";
+  x_load_disp rdx r12 vm_off_reg_deliver;
+  x_cmp_ri rdx 0; x_jl "_vth_run_mode";
+  x_mov_rr rdi r12; x_mov_rr rsi r15;
+  x_call "_vm_copy_tree"; x_mov_rr r13 rax; x_mov_imm64 r14 0;
+  x_mov_abs64 rbp "_str_deliver"; x_mov_imm64 rdx 7;
+  x_jmp "_vth_pack";
+  x_label "_vth_run_mode";
+  x_mov_rr rdi r12; x_mov_rr rsi r15; x_load_disp rdx r12 vm_off_reg_f;
+  x_call "_vm_copy_tree"; x_mov_rr r13 rax;
+  x_mov_rr rdi r12; x_mov_rr rsi r15; x_load_disp rdx r12 vm_off_reg_x;
+  x_call "_vm_copy_tree"; x_mov_rr r14 rax;
+  x_mov_abs64 rbp "_str_run"; x_mov_imm64 rdx 3;
+
+  x_label "_vth_pack";
+  x_push rdx;                          -- mode_len
+  x_mov_rr rdi r14; x_mov_rr rsi rbx; x_call "_vm_alloc_fork";
+  x_mov_rr rdi r13; x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_pop rsi; x_mov_rr rdi rbp; x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdi rax; x_mov_rr rsi rbx; x_call "_vm_alloc_fork";
+  x_mov_abs64 rdi "_str_vm"; x_mov_imm64 rsi 2; x_mov_rr rdx rax;
+  x_call "_vm_rose_h";
+  x_pop r15; x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx;
+  x_ret;
+
+  -- Helper: _decode_list_to_buf(rdi = list_h, rsi = out_arr, rdx = max_len) -> rax = count | -1
+  -- Uses r15 = src_vm.
+  x_label "_decode_list_to_buf";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_mov_rr r12 rdi;                    -- cur
+  x_mov_rr r13 rsi;                    -- out_arr
+  x_mov_rr r14 rdx;                    -- max
+  x_mov_imm64 rbx 0;                   -- cnt
+  x_label "_dlb_loop";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r12;
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_leaf; x_jz "_dlb_ok";
+  x_cmp_ri rcx tag_ext; x_jnz "_dlb_not_ext";
+  x_mov_rr rdi r12; x_call "_vm_materialize_one";
+  x_cmp_rr rax r12; x_jz "_dlb_err";
+  x_mov_rr r12 rax;
+  x_jmp "_dlb_loop";
+  x_label "_dlb_not_ext";
+  x_cmp_ri rcx tag_fork; x_jnz "_dlb_err";
+  x_cmp_rr rbx r14; x_jge "_dlb_err";
+  x_mov_rr rdx rax; x_shr_ri rdx 2; x_and_ri rdx mask30;
+  x_store_sib8 r13 rbx rdx;
+  x_add_ri rbx 1;
+  x_shr_ri rax 32;
+  x_mov_rr r12 rax;
+  x_jmp "_dlb_loop";
+  x_label "_dlb_ok";
+  x_mov_rr rax rbx;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx;
+  x_ret;
+  x_label "_dlb_err";
+  x_mov_imm64 rax (-1);
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx;
+  x_ret;
+
+  -- Helper: _str_eq_lit(rdi = b_idx, rsi = lit_ptr, rdx = lit_len) -> rax = 1/0 (r15=vm)
+  x_label "_str_eq_lit";
+  x_load_disp r8 r15 vm_off_b_len;
+  x_load_sib8 rcx r8 rdi;
+  x_cmp_rr rcx rdx; x_jnz "_sel_no";
+  x_load_disp r9 r15 vm_off_b_off;
+  x_load_sib8 rdi r9 rdi;
+  x_load_disp r10 r15 vm_off_b_buf;
+  x_add_rr rdi r10;
+  x_jmp "_memeq_bytes";
+  x_label "_sel_no";
+  x_mov_imm64 rax 0;
+  x_ret;
+
+  -- _vm_of_heap(rdi = src_vm, rsi = root_h) -> rax = new_vm* | 0 (err set on rdi)
+  x_label "_vm_of_heap";
+  x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14; x_push r15;
+  x_mov_rr r15 rdi;                    -- src_vm
+  x_sub_ri rsp 64;                     -- [0..39] = 5 fields
+  x_mov_rr rdi rsi;
+  x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_voh_err";
+  x_mov_rr r12 rdx;                    -- fields_h
+  x_mov_rr rdi rax; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_voh_err";
+  x_mov_rr rdi rax; x_mov_abs64 rsi "_str_vm"; x_mov_imm64 rdx 2;
+  x_call "_str_eq_lit";
+  x_test_rr rax rax; x_jz "_voh_err";
+
+  x_mov_rr rdi r12; x_mov_rr rsi rsp; x_mov_imm64 rdx 5;
+  x_call "_decode_list_to_buf";
+  x_cmp_ri rax 5; x_jnz "_voh_err";
+
+  -- mode string
+  x_load_disp rdi rsp 0;
+  x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_voh_err";
+  x_mov_rr r12 rax;                    -- mode_b_idx
+
+  -- decode stack frames (up to 4096 frames on mmap temp buffer)
+  x_mov_imm64 rdi 32768; x_call "_mmap_anon";
+  x_mov_rr r13 rax;                    -- frames_buf
+  x_load_disp rdi rsp 24;              -- stack_h
+  x_mov_rr rsi r13; x_mov_imm64 rdx 4096;
+  x_call "_decode_list_to_buf";
+  x_cmp_ri rax 0; x_jl "_voh_err_free_f";
+  x_mov_rr r14 rax;                    -- n_frames
+
+  -- Create dst_vm in rbx (disable jets for exact step-level tree.step replay)
+  x_call "_vm_create";
+  x_mov_rr rbx rax;
+  x_mov_imm64 rcx 1; x_store_disp rbx vm_off_no_jets rcx;
+
+  -- Push frames bottom-first: i = n_frames - 1 downto 0
+  x_mov_rr rbp r14;
+  x_label "_voh_floop";
+  x_test_rr rbp rbp; x_jz "_voh_fdone";
+  x_sub_ri rbp 1;
+  x_load_sib8 rdi r13 rbp;             -- fh (in src_vm = r15)
+  x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_voh_err_vm";
+  x_push rdx;                          -- fargs_h
+  x_mov_rr rdi rax; x_call "_vm_coerce_bytes";
+  x_pop r8;                            -- fargs_h
+  x_test_rr rdx rdx; x_jz "_voh_err_vm";
+  x_sub_ri rsp 24;                     -- [0..15]=fargs[2], [16]=ftag_idx
+  x_store_disp rsp 16 rax;
+  x_mov_rr rdi r8; x_mov_rr rsi rsp; x_mov_imm64 rdx 2;
+  x_call "_decode_list_to_buf";
+  x_cmp_ri rax 1; x_jl "_voh_frame_bad";
+  x_mov_rr r9 rax;                     -- argc (1 or 2)
+  x_load_disp rdi rsp 16;
+  x_mov_abs64 rsi "_str_kgo"; x_mov_imm64 rdx 4;
+  x_push r9; x_call "_str_eq_lit"; x_pop r9;
+  x_test_rr rax rax; x_jz "_voh_chk_ks1";
+  x_mov_rr rdi r15; x_mov_rr rsi rbx; x_load_disp rdx rsp 0;
+  x_call "_vm_copy_tree";
+  x_shl_ri rax 2; x_or_ri rax k_go;
+  x_jmp "_voh_push_kw";
+  x_label "_voh_chk_ks1";
+  x_load_disp rdi rsp 16;
+  x_mov_abs64 rsi "_str_ks1"; x_mov_imm64 rdx 7;
+  x_push r9; x_call "_str_eq_lit"; x_pop r9;
+  x_test_rr rax rax; x_jz "_voh_chk_ks2";
+  x_cmp_ri r9 2; x_jnz "_voh_frame_bad";
+  x_mov_rr rdi r15; x_mov_rr rsi rbx; x_load_disp rdx rsp 0;
+  x_call "_vm_copy_tree";
+  x_push rax;
+  x_mov_rr rdi r15; x_mov_rr rsi rbx; x_load_disp rdx rsp 16; -- +8 shifted by push! rsp+8+8=16? Wait: rsp+8 was fargs[1], pushed 8 -> rsp+16!
+  x_call "_vm_copy_tree";
+  x_mov_rr rdx rax; x_pop rax;
+  x_shl_ri rax 2; x_shl_ri rdx 32; x_or_rr rax rdx; x_or_ri rax k_stem_first;
+  x_jmp "_voh_push_kw";
+  x_label "_voh_chk_ks2";
+  x_load_disp rdi rsp 16;
+  x_mov_abs64 rsi "_str_ks2"; x_mov_imm64 rdx 7;
+  x_push r9; x_call "_str_eq_lit"; x_pop r9;
+  x_test_rr rax rax; x_jz "_voh_chk_kfk";
+  x_mov_rr rdi r15; x_mov_rr rsi rbx; x_load_disp rdx rsp 0;
+  x_call "_vm_copy_tree";
+  x_shl_ri rax 2; x_or_ri rax k_stem_second;
+  x_jmp "_voh_push_kw";
+  x_label "_voh_chk_kfk";
+  x_load_disp rdi rsp 16;
+  x_mov_abs64 rsi "_str_kfk"; x_mov_imm64 rdx 6;
+  x_push r9; x_call "_str_eq_lit"; x_pop r9;
+  x_test_rr rax rax; x_jz "_voh_frame_bad";
+  x_mov_rr rdi r15; x_mov_rr rsi rbx; x_load_disp rdx rsp 0;
+  x_call "_vm_copy_tree";
+  x_shl_ri rax 2; x_or_ri rax k_fork_after_first;
+  x_label "_voh_push_kw";
+  x_add_ri rsp 24;
+  x_load_disp r8 rbx vm_off_sp;
+  x_load_disp r9 rbx vm_off_k_cap;
+  x_cmp_rr r8 r9; x_jl "_voh_stk_ok";
+  x_push rax; x_push r15; x_mov_rr r15 rbx; x_call "_vm_grow_stack"; x_pop r15; x_pop rax;
+  x_load_disp r8 rbx vm_off_sp;
+  x_label "_voh_stk_ok";
+  x_load_disp r10 rbx vm_off_stack;
+  x_store_sib8 r10 r8 rax;
+  x_add_ri r8 1;
+  x_store_disp rbx vm_off_sp r8;
+  x_jmp "_voh_floop";
+
+  x_label "_voh_frame_bad";
+  x_add_ri rsp 24;
+  x_jmp "_voh_err_vm";
+
+  x_label "_voh_fdone";
+  x_mov_rr rdi r13; x_mov_imm64 rsi 32768; x_call "_munmap_anon";
+
+  -- dirty_h (rsp+32)
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_disp r9 rsp 32;
+  x_load_sib8 rax r8 r9;
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_stem; x_jnz "_voh_d0";
+  x_mov_imm64 rcx 1; x_store_disp rbx vm_off_dirty rcx;
+  x_label "_voh_d0";
+
+  -- Dispatch mode (r12 = mode_b_idx in src_vm=r15)
+  x_mov_rr rdi r12; x_mov_abs64 rsi "_str_run"; x_mov_imm64 rdx 3;
+  x_call "_str_eq_lit";
+  x_test_rr rax rax; x_jz "_voh_m_del";
+  x_mov_rr rdi r15; x_mov_rr rsi rbx; x_load_disp rdx rsp 8; x_call "_vm_copy_tree";
+  x_store_disp rbx vm_off_reg_f rax;
+  x_mov_rr rdi r15; x_mov_rr rsi rbx; x_load_disp rdx rsp 16; x_call "_vm_copy_tree";
+  x_store_disp rbx vm_off_reg_x rax;
+  x_mov_imm64 rcx status_running; x_store_disp rbx vm_off_status rcx;
+  x_jmp "_voh_ok";
+
+  x_label "_voh_m_del";
+  x_mov_rr rdi r12; x_mov_abs64 rsi "_str_deliver"; x_mov_imm64 rdx 7;
+  x_call "_str_eq_lit";
+  x_test_rr rax rax; x_jz "_voh_m_norm";
+  x_mov_rr rdi r15; x_mov_rr rsi rbx; x_load_disp rdx rsp 8; x_call "_vm_copy_tree";
+  x_store_disp rbx vm_off_reg_deliver rax;
+  x_mov_imm64 rcx status_running; x_store_disp rbx vm_off_status rcx;
+  x_jmp "_voh_ok";
+
+  x_label "_voh_m_norm";
+  x_mov_rr rdi r12; x_mov_abs64 rsi "_str_normal"; x_mov_imm64 rdx 6;
+  x_call "_str_eq_lit";
+  x_test_rr rax rax; x_jz "_voh_m_pend";
+  x_mov_rr rdi r15; x_mov_rr rsi rbx; x_load_disp rdx rsp 8; x_call "_vm_copy_tree";
+  x_store_disp rbx vm_off_res_h rax;
+  x_store_disp rbx vm_off_reg_f rax;
+  x_mov_imm64 rcx status_normal; x_store_disp rbx vm_off_status rcx;
+  x_jmp "_voh_ok";
+
+  x_label "_voh_m_pend";
+  x_mov_rr rdi r12; x_mov_abs64 rsi "_str_pending"; x_mov_imm64 rdx 7;
+  x_call "_str_eq_lit";
+  x_test_rr rax rax; x_jz "_voh_m_trap";
+  x_load_disp rdi rsp 8; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_voh_err_vm2";
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 rdi r8 rax;
+  x_load_disp r9 r15 vm_off_b_len; x_load_sib8 rsi r9 rax;
+  x_load_disp r10 r15 vm_off_b_buf; x_add_rr rdi r10;
+  x_push r15; x_mov_rr r15 rbx; x_call "_vm_intern_prim"; x_pop r15;
+  x_store_disp rbx vm_off_pending_op rax;
+  x_mov_rr rdi r15; x_mov_rr rsi rbx; x_load_disp rdx rsp 16; x_call "_vm_copy_tree";
+  x_store_disp rbx vm_off_pending_arg rax;
+  x_mov_imm64 rcx status_pending; x_store_disp rbx vm_off_status rcx;
+  x_jmp "_voh_ok";
+
+  x_label "_voh_m_trap";
+  x_mov_rr rdi r12; x_mov_abs64 rsi "_str_trapped"; x_mov_imm64 rdx 7;
+  x_call "_str_eq_lit";
+  x_test_rr rax rax; x_jz "_voh_m_ovf";
+  x_mov_abs64 rax "_err_vm_shape"; x_store_disp rbx vm_off_err_ptr rax;
+  x_mov_imm64 rax 42; x_store_disp rbx vm_off_err_len rax;
+  x_mov_imm64 rcx status_trapped; x_store_disp rbx vm_off_status rcx;
+  x_jmp "_voh_ok";
+
+  x_label "_voh_m_ovf";
+  x_mov_rr rdi r15; x_mov_rr rsi rbx; x_load_disp rdx rsp 8; x_call "_vm_copy_tree";
+  x_store_disp rbx vm_off_reg_f rax;
+  x_mov_rr rdi r15; x_mov_rr rsi rbx; x_load_disp rdx rsp 16; x_call "_vm_copy_tree";
+  x_store_disp rbx vm_off_reg_x rax;
+  x_mov_imm64 rcx status_stack_overflow; x_store_disp rbx vm_off_status rcx;
+
+  x_label "_voh_ok";
+  x_mov_rr rax rbx;
+  x_add_ri rsp 64;
+  x_pop r15; x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx;
+  x_ret;
+
+  x_label "_voh_err_vm";
+  x_mov_rr rdi r13; x_mov_imm64 rsi 32768; x_call "_munmap_anon";
+  x_label "_voh_err_vm2";
+  x_mov_rr rdi rbx; x_call "_vm_destroy";
+  x_jmp "_voh_err";
+  x_label "_voh_err_free_f";
+  x_mov_rr rdi r13; x_mov_imm64 rsi 32768; x_call "_munmap_anon";
+  x_label "_voh_err";
+  x_mov_abs64 rax "_err_vm_shape"; x_store_disp r15 vm_off_err_ptr rax;
+  x_mov_imm64 rax 42; x_store_disp r15 vm_off_err_len rax;
+  x_mov_imm64 rax 0;
+  x_add_ri rsp 64;
+  x_pop r15; x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx;
+  x_ret
+]
+
+-- ── Core VM Stepper & Driver (_vm_start, _vm_continue, _vm_resume) ──────────
+
+def vm_engine_core = asm_pack_items [
+  -- _vm_exec_pure(rdi = pid, rsi = arg) -> rax = res_h | -1 (with r15 = vm*)
+  x_label "_vm_exec_pure";
+  x_cmp_ri rdi 0; x_jnz "_vep_1";
+  -- tree.eq
+  x_mov_rr rdi rsi; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_vep_err_pair";
+  x_mov_rr rdi rax; x_mov_rr rsi rdx;
+  x_jmp "_vm_tree_eq";                 -- returns 0 or 1 (matches Leaf or Stem Leaf!)
+  x_label "_vep_1";
+  x_cmp_ri rdi 1; x_jnz "_vep_2";
+  -- tree.hash
+  x_mov_rr rdi rsi;
+  x_jmp "_vm_merkle_hash_hex";         -- returns PackBytes 64-char hex handle!
+  x_label "_vep_2";
+  x_cmp_ri rdi 2; x_jnz "_vep_3";
+  -- tree.size
+  x_mov_rr rdi rsi;
+  x_call "_vm_tree_size";
+  x_mov_rr rdi rax;
+  x_jmp "_vm_alloc_int";
+  x_label "_vep_3";
+  x_cmp_ri rdi 3; x_jnz "_vep_4_10";
+  -- tree.step
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_mov_rr rdi rsi; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_vts_err_pair";
+  x_mov_rr r12 rdx;                    -- payload_h
+  x_mov_rr rdi rax; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_vts_err_int";
+  -- cap budget = min(max(0, sub_fuel), vm->fuel)
+  x_cmp_ri rax 0; x_jge "_vts_f0"; x_mov_imm64 rax 0; x_label "_vts_f0";
+  x_load_disp rcx r15 vm_off_fuel;
+  x_cmp_rr rax rcx; x_jle "_vts_f1"; x_mov_rr rax rcx; x_label "_vts_f1";
+  x_mov_rr rbx rax;                    -- budget
+
+  x_mov_rr rdi r12; x_call "_vm_is_vm_tag";
+  x_test_rr rax rax; x_jz "_vts_shorthand";
+  -- <"vm" | ...> state stepping
+  x_mov_rr rdi r15; x_mov_rr rsi r12;
+  x_call "_vm_of_heap";
+  x_test_rr rax rax; x_jz "_vts_err";
+  x_mov_rr r13 rax;                    -- sub_vm
+  x_load_disp rcx r13 vm_off_status;
+  x_cmp_ri rcx status_running; x_jz "_vts_do_step";
+  x_cmp_ri rcx status_fuel_exhausted; x_jnz "_vts_proj";
+  x_label "_vts_do_step";
+  x_load_disp r14 r13 vm_off_steps;
+  x_mov_rr rdi r13; x_mov_rr rsi rbx;
+  x_call "_vm_continue";
+  x_load_disp rax r13 vm_off_steps;
+  x_sub_rr rax r14;
+  x_load_disp rcx r15 vm_off_fuel;
+  x_sub_rr rcx rax;
+  x_cmp_ri rcx 0; x_jge "_vts_f2"; x_mov_imm64 rcx 0; x_label "_vts_f2";
+  x_store_disp r15 vm_off_fuel rcx;
+  x_label "_vts_proj";
+  x_mov_rr rdi r15; x_mov_rr rsi r13;
+  x_call "_vm_to_heap";
+  x_push rax;
+  x_mov_rr rdi r13; x_call "_vm_destroy";
+  x_pop rax;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx;
+  x_ret;
+
+  x_label "_vts_shorthand";
+  x_mov_rr rdi r12; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_vts_err_pair";
+  x_mov_rr r12 rax; x_mov_rr r14 rdx;  -- fn_h, a_h
+  x_call "_vm_create";
+  x_mov_rr r13 rax;                    -- sub_vm
+  x_mov_imm64 rcx 1; x_store_disp r13 vm_off_no_jets rcx;
+  x_mov_rr rdi r15; x_mov_rr rsi r13; x_mov_rr rdx r12; x_call "_vm_copy_tree";
+  x_mov_rr r12 rax;
+  x_mov_rr rdi r15; x_mov_rr rsi r13; x_mov_rr rdx r14; x_call "_vm_copy_tree";
+  x_mov_rr rdi r13; x_mov_rr rsi r12; x_mov_rr rdx rax; x_mov_rr rcx rbx;
+  x_call "_vm_start";
+  x_load_disp rax r13 vm_off_steps;
+  x_load_disp rcx r15 vm_off_fuel;
+  x_sub_rr rcx rax;
+  x_cmp_ri rcx 0; x_jge "_vts_f3"; x_mov_imm64 rcx 0; x_label "_vts_f3";
+  x_store_disp r15 vm_off_fuel rcx;
+  x_load_disp rax r13 vm_off_status;
+  x_cmp_ri rax status_normal; x_jnz "_vts_short_fail";
+  x_mov_rr rdi r13; x_mov_rr rsi r15; x_load_disp rdx r13 vm_off_res_h;
+  x_call "_vm_copy_tree";
+  x_mov_imm64 rdi 1; x_mov_rr rsi rax;
+  x_call "_vm_alloc_fork";
+  x_jmp "_vts_short_done";
+  x_label "_vts_short_fail";
+  x_mov_imm64 rax 0;
+  x_label "_vts_short_done";
+  x_push rax; x_mov_rr rdi r13; x_call "_vm_destroy"; x_pop rax;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx;
+  x_ret;
+
+  x_label "_vts_err_pair";
+  x_mov_abs64 rax "_err_pair"; x_store_disp r15 vm_off_err_ptr rax;
+  x_mov_imm64 rax 27; x_store_disp r15 vm_off_err_len rax;
+  x_jmp "_vts_err";
+  x_label "_vts_err_int";
+  x_mov_abs64 rax "_err_int"; x_store_disp r15 vm_off_err_ptr rax;
+  x_mov_imm64 rax 25; x_store_disp r15 vm_off_err_len rax;
+  x_label "_vts_err";
+  x_mov_imm64 rax (-1);
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx;
+  x_ret;
+
+  x_label "_vep_4_10";
+  x_cmp_ri rdi 10; x_jg "_vep_11_16";
+  x_jmp "_prim_bytes_op";
+  x_label "_vep_11_16";
+  x_cmp_ri rdi 16; x_jg "_vep_17";
+  x_jmp "_prim_int_arith";
+  x_label "_vep_17";
+  x_cmp_ri rdi 17; x_jnz "_vep_18";
+  x_mov_rr rdi rsi; x_jmp "_prim_int_to_bytes";
+  x_label "_vep_18";
+  x_cmp_ri rdi 18; x_jnz "_vep_22";
+  x_mov_rr rdi rsi; x_jmp "_prim_bytes_to_int";
+  x_label "_vep_22";
+  x_cmp_ri rdi 22; x_jnz "_vep_bitwise";
+  x_mov_rr rdi rsi; x_jmp "_prim_int_bnot";
+  x_label "_vep_bitwise";
+  x_jmp "_prim_int_arith";
+
+  x_label "_vep_err_pair";
+  x_mov_abs64 rax "_err_pair"; x_store_disp r15 vm_off_err_ptr rax;
+  x_mov_imm64 rax 27; x_store_disp r15 vm_off_err_len rax;
+  x_mov_imm64 rax (-1);
+  x_ret
+]
+
+def vm_hot_loop_code = asm_pack_items [
+  -- _vm_drive() -> rax = status (expects r15 = vm*, fuel already in vm->fuel)
+  -- Hot register invariant inside _vm_run/_vm_deliver:
+  --   r15 = vm*, r14 = nodes, r13 = stack, r12 = sp, rbx = fuel, rbp = top
+  x_label "_vm_drive";
+  x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14;
+  x_load_disp r8 r15 vm_off_fuel;
+  x_push r8;                           -- [rsp] = fuel0 (for steps += fuel0 - fuel)
+
+  x_label "_vd_reload";
+  x_load_disp r14 r15 vm_off_nodes;
+  x_load_disp r13 r15 vm_off_stack;
+  x_load_disp r12 r15 vm_off_sp;
+  x_load_disp rbx r15 vm_off_fuel;
+  x_load_disp rbp r15 vm_off_top;
+  x_load_disp rdi r15 vm_off_reg_deliver;
+  x_cmp_ri rdi 0;
+  x_jge "_vm_deliver";
+  x_load_disp rdi r15 vm_off_reg_f;
+  x_load_disp rsi r15 vm_off_reg_x;
+
+  -- _vm_run(rdi = f, rsi = x)
+  x_label "_vm_run";
+  x_cmp_ri rbx 0;
+  x_jle "_vr_fuel_out";
+  x_load_sib8 rax r14 rdi;              -- fw = nodes[f]
+  x_mov_rr rcx rax; x_and_ri rcx 3;    -- ft
+
+  x_test_rr rcx rcx;                   -- ft == 0 (Leaf)
+  x_jnz "_vr_not_leaf";
+  x_load_disp rdx r15 vm_off_gc_thresh;
+  x_cmp_rr rbp rdx;
+  x_jge "_vr_gc";
+  x_mov_rr rax rsi; x_shl_ri rax 2; x_or_ri rax tag_stem;
+  x_store_sib8 r14 rbp rax;
+  x_mov_rr rdi rbp;
+  x_add_ri rbp 1;
+  x_sub_ri rbx 1;
+  x_jmp "_vm_deliver";
+
+  x_label "_vr_not_leaf";
+  x_cmp_ri rcx tag_stem;               -- ft == 1 (Stem a)
+  x_jnz "_vr_not_stem";
+  x_load_disp rdx r15 vm_off_gc_thresh;
+  x_cmp_rr rbp rdx;
+  x_jge "_vr_gc";
+  -- Stem(a) already has the left handle in position.
+  x_sub_ri rax tag_stem;
+  x_shl_ri rsi 32;
+  x_or_rr rax rsi; x_or_ri rax tag_fork;
+  x_store_sib8 r14 rbp rax;
+  x_mov_rr rdi rbp;
+  x_add_ri rbp 1;
+  x_sub_ri rbx 1;
+  x_jmp "_vm_deliver";
+
+  x_label "_vr_not_stem";
+  x_cmp_ri rcx tag_fork;               -- ft == 2 (Fork(a, b))
+  x_jnz "_vr_ext";
+  x_mov32_rr r8 rax; x_shr_ri r8 2;
+  x_mov_rr r9 rax; x_shr_ri r9 32;                    -- b
+  x_load_sib8 r10 r14 r8;              -- aw = nodes[a]
+  x_mov_rr rcx r10; x_and_ri rcx 3;    -- at
+
+  x_test_rr rcx rcx;                   -- at == 0 -> K-rule: Fork(Leaf, b) x -> b
+  x_jnz "_vr_not_k";
+  x_mov_rr rdi r9;
+  x_sub_ri rbx 1;
+  x_jmp "_vm_deliver";
+
+  x_label "_vr_not_k";
+  x_cmp_ri rcx tag_stem;               -- at == 1 -> S-rule: Fork(Stem a1, b) x
+  x_jnz "_vr_not_s";
+  x_shr_ri r10 2; x_and_ri r10 mask30; -- a1
+  x_load_sib8 r11 r14 r10;             -- a1w
+  x_load_sib8 rdx r14 r9;              -- bw
+  -- The low word of K(y) = Fork(Leaf, y) is exactly tag_fork.
+  -- A 32-bit register move clears the high word in one instruction.
+  x_mov32_rr rcx r11; x_cmp_ri rcx tag_fork; x_jnz "_vr_s_chk_bk";
+  x_shr_ri r11 32;
+  x_mov32_rr rcx rdx; x_cmp_ri rcx tag_fork; x_jnz "_vr_s_k_chk_bi";
+  -- S(K fn)(K y) x -> fn y
+  x_mov_rr rdi r11;
+  x_mov_rr rsi rdx; x_shr_ri rsi 32;
+  x_sub_ri rbx 1;
+  x_jmp "_vm_run";
+  x_label "_vr_s_k_chk_bi";
+  -- I = Fork(Fork(Leaf, Leaf), Leaf), so the upper word must be zero.
+  x_cmp_rr rdx rcx; x_jnz "_vr_s_k_not_bk";
+  x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_vr_s_k_not_bk";
+  x_mov_rr rcx rdx; x_shr_ri rcx 2;
+  x_load_sib8 rax r14 rcx;
+  x_cmp_ri rax tag_fork; x_jnz "_vr_s_k_not_bk";
+  -- S(K fn) I x -> fn x
+  x_mov_rr rdi r11;
+  x_sub_ri rbx 1;
+  x_jmp "_vm_run";
+  x_label "_vr_s_k_not_bk";
+  -- B = S(K fn) b x -> fn (b x)
+  x_load_disp rcx r15 vm_off_k_cap;
+  x_cmp_rr r12 rcx; x_jge "_vr_stk";
+  x_shl_ri r11 2; x_or_ri r11 k_stem_second;
+  x_store_sib8 r13 r12 r11;
+  x_add_ri r12 1;
+  x_mov_rr rdi r9;
+  x_sub_ri rbx 1;
+  x_jmp "_vm_run";
+
+  x_label "_vr_s_chk_bk";
+  x_mov32_rr rcx rdx; x_cmp_ri rcx tag_fork; x_jnz "_vr_s_chk_bi";
+  -- C = S a1 (K y) x -> (a1 x) y
+  x_load_disp rcx r15 vm_off_k_cap;
+  x_cmp_rr r12 rcx; x_jge "_vr_stk";
+  x_shr_ri rdx 32;
+  x_shl_ri rdx 2;                      -- k_go = 0
+  x_store_sib8 r13 r12 rdx;
+  x_add_ri r12 1;
+  x_mov_rr rdi r10;
+  x_sub_ri rbx 1;
+  x_jmp "_vm_run";
+
+  x_label "_vr_s_chk_bi";
+  -- I = Fork(Fork(Leaf, Leaf), Leaf), so the upper word must be zero.
+  x_cmp_rr rdx rcx; x_jnz "_vr_s_general";
+  x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_vr_s_general";
+  x_mov_rr rcx rdx; x_shr_ri rcx 2;
+  x_load_sib8 rax r14 rcx;
+  x_cmp_ri rax tag_fork; x_jnz "_vr_s_general";
+  -- S a1 I x -> (a1 x) x
+  x_load_disp rcx r15 vm_off_k_cap;
+  x_cmp_rr r12 rcx; x_jge "_vr_stk";
+  x_mov_rr rax rsi; x_shl_ri rax 2;  -- k_go(x)
+  x_store_sib8 r13 r12 rax;
+  x_add_ri r12 1;
+  x_mov_rr rdi r10;
+  x_sub_ri rbx 1;
+  x_jmp "_vm_run";
+
+  x_label "_vr_s_general";
+  x_load_disp rcx r15 vm_off_k_cap;
+  x_cmp_rr r12 rcx; x_jge "_vr_stk";
+  x_shl_ri r9 2; x_shl_ri rsi 32;
+  x_or_rr r9 rsi; x_or_ri r9 k_stem_first;
+  x_store_sib8 r13 r12 r9;
+  x_add_ri r12 1;
+  x_mov_rr rdi r10;
+  x_shr_ri rsi 32;                     -- restore x!
+  x_sub_ri rbx 1;
+  x_jmp "_vm_run";
+
+  x_label "_vr_not_s";
+  x_cmp_ri rcx tag_fork;               -- at == 2 -> Triage: Fork(Fork(w,y), b) x
+  x_jnz "_vr_mat";                     -- a is Ext!
+  -- Fast identity I = Fork(Fork(0, 0), 0): aw == 2 && b == 0
+  x_cmp_ri r10 tag_fork; x_jnz "_vr_tri_dispatch";
+  x_test_rr r9 r9; x_jnz "_vr_tri_dispatch";
+  x_mov_rr rdi rsi;
+  x_sub_ri rbx 1;
+  x_jmp "_vm_deliver";
+
+  x_label "_vr_tri_dispatch";
+  x_load_sib8 r11 r14 rsi;             -- xw = nodes[x]
+  x_mov_rr rcx r11; x_and_ri rcx 3;    -- xt
+  x_test_rr rcx rcx;                   -- xt == 0 -> deliver w
+  x_jnz "_vr_tri_not0";
+  x_mov_rr rdi r10; x_shr_ri rdi 2; x_and_ri rdi mask30;
+  x_sub_ri rbx 1;
+  x_jmp "_vm_deliver";
+  x_label "_vr_tri_not0";
+  x_cmp_ri rcx tag_stem;               -- xt == 1 -> run(y, u)
+  x_jnz "_vr_tri_not1";
+  x_mov_rr rdi r10; x_shr_ri rdi 32;   -- y
+  x_mov_rr rsi r11; x_shr_ri rsi 2; x_and_ri rsi mask30; -- u
+  x_sub_ri rbx 1;
+  x_jmp "_vm_run";
+  x_label "_vr_tri_not1";
+  x_cmp_ri rcx tag_fork;               -- xt == 2 -> Fork(u, v)
+  x_jnz "_vr_mat";                     -- x is Ext!
+  x_mov_rr r8 r11; x_shr_ri r8 2; x_and_ri r8 mask30; -- u
+  x_mov_rr r10 r11; x_shr_ri r10 32;                  -- v
+  -- fst fast path: b == 1 (Stem Leaf) -> deliver u
+  x_cmp_ri r9 1; x_jnz "_vr_tri_chk_snd";
+  x_mov_rr rdi r8;
+  x_sub_ri rbx 1;
+  x_jmp "_vm_deliver";
+  x_label "_vr_tri_chk_snd";
+  -- snd fast path: b is Fork(0, I)
+  x_load_sib8 rdx r14 r9;              -- bw
+  x_mov_rr rcx rdx; x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_vr_tri_gen";
+  x_mov_rr rcx rdx; x_shr_ri rcx 2; x_and_ri rcx mask30; x_test_rr rcx rcx; x_jnz "_vr_tri_gen";
+  x_shr_ri rdx 32;                     -- c
+  x_load_sib8 rax r14 rdx;             -- cw
+  x_mov_rr rcx rax; x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_vr_tri_gen";
+  x_mov_rr rcx rax; x_shr_ri rcx 32; x_test_rr rcx rcx; x_jnz "_vr_tri_gen";
+  x_shr_ri rax 2; x_and_ri rax mask30;
+  x_load_sib8 rax r14 rax;
+  x_cmp_ri rax tag_fork; x_jnz "_vr_tri_gen";
+  x_mov_rr rdi r10;                    -- deliver v
+  x_sub_ri rbx 1;
+  x_jmp "_vm_deliver";
+  x_label "_vr_tri_gen";
+  x_load_disp rcx r15 vm_off_k_cap;
+  x_cmp_rr r12 rcx; x_jge "_vr_stk";
+  x_shl_ri r10 2; x_or_ri r10 k_fork_after_first;
+  x_store_sib8 r13 r12 r10;
+  x_add_ri r12 1;
+  x_mov_rr rdi r9;
+  x_mov_rr rsi r8;
+  x_sub_ri rbx 1;
+  x_jmp "_vm_run";
+
+  x_label "_vr_ext";
+  -- f is Ext (sub=0 Prim, sub=3 Jet, else materialize!)
+  x_mov_rr rcx rax; x_shr_ri rcx 2; x_and_ri rcx 7;
+  x_cmp_ri rcx ext_prim;
+  x_jz "_vr_ext_prim";
+  x_cmp_ri rcx ext_jet;
+  x_jnz "_vr_mat";
+  x_load_disp rdx r15 vm_off_no_jets;
+  x_test_rr rdx rdx; x_jnz "_vr_mat";
+  -- Native x86-64 ext_jet dispatch!
+  x_mov_rr r8 rax; x_shr_ri r8 32;     -- canon_h (or Fork(canon_f, arg1) if partial)
+  x_mov32_rr rdx rax; x_shr_ri rdx 5;  -- 27-bit jet_id
+  x_sub_ri rbx 1;
+  x_store_disp r15 vm_off_top rbp;
+  x_store_disp r15 vm_off_sp r12;
+  x_store_disp r15 vm_off_fuel rbx;
+  x_mov_imm64 rcx (-1);
+  x_store_disp r15 vm_off_reg_f rcx;
+  x_store_disp r15 vm_off_reg_x rcx;
+  x_store_disp r15 vm_off_reg_deliver rcx;
+  x_push rdx; x_push rsi; x_push r8;
+  x_mov_rr rdi rdx;                    -- jet_id
+  x_mov_rr rdx r8;                     -- canon_h
+  x_call "_vm_exec_jet";
+  x_pop r8; x_pop rsi; x_pop rdx;
+  x_cmp_ri rax 0; x_jge "_vr_jet_ok";
+  x_cmp_ri rax (-2); x_jnz "_vr_trapped";
+  -- Transparent fallback (-2): run exact canonical tree!
+  x_test_ri rdx 67108864;              -- partial jet bit (1 << 26)?
+  x_jnz "_vr_jet_fb_part";
+  x_store_disp r15 vm_off_reg_f r8;
+  x_store_disp r15 vm_off_reg_x rsi;
+  x_jmp "_vd_reload";
+  x_label "_vr_jet_fb_part";
+  -- Partial jet fallback: r8 = Fork(canon_f, arg1), rsi = arg2
+  -- Push k_go(arg2) on stack, set reg_f = canon_f, reg_x = arg1
+  x_load_disp r12 r15 vm_off_sp;
+  x_load_disp rcx r15 vm_off_k_cap;
+  x_cmp_rr r12 rcx; x_jl "_vr_jf_stk_ok";
+  x_push r8; x_push rsi; x_call "_vm_grow_stack"; x_pop rsi; x_pop r8;
+  x_load_disp r12 r15 vm_off_sp;
+  x_label "_vr_jf_stk_ok";
+  x_load_disp r13 r15 vm_off_stack;
+  x_mov_rr rax rsi; x_shl_ri rax 2;    -- k_go(arg2)
+  x_store_sib8 r13 r12 rax;
+  x_add_ri r12 1; x_store_disp r15 vm_off_sp r12;
+  x_load_disp r14 r15 vm_off_nodes;
+  x_load_sib8 rax r14 r8;
+  x_mov_rr rcx rax; x_shr_ri rcx 2; x_and_ri rcx mask30; -- canon_f
+  x_shr_ri rax 32;                                        -- arg1
+  x_store_disp r15 vm_off_reg_f rcx;
+  x_store_disp r15 vm_off_reg_x rax;
+  x_jmp "_vd_reload";
+  x_label "_vr_jet_ok";
+  x_store_disp r15 vm_off_reg_deliver rax;
+  x_jmp "_vd_reload";
+  x_label "_vr_ext_prim";
+  x_shr_ri rax 5;                      -- pid
+  x_sub_ri rbx 1;
+  x_store_disp r15 vm_off_top rbp;
+  x_store_disp r15 vm_off_sp r12;
+  x_store_disp r15 vm_off_fuel rbx;
+  x_store_disp r15 vm_off_pending_op rax;
+  x_store_disp r15 vm_off_pending_arg rsi;
+  x_mov_imm64 rcx (-1);
+  x_store_disp r15 vm_off_reg_f rcx;
+  x_store_disp r15 vm_off_reg_x rcx;
+  x_store_disp r15 vm_off_reg_deliver rcx;
+  x_cmp_ri rax 32;
+  x_jge "_vr_host_pending";
+  -- Pure primitive!
+  x_mov_rr rdi rax;
+  x_call "_vm_exec_pure";
+  x_cmp_ri rax 0;
+  x_jl "_vr_trapped";
+  x_store_disp r15 vm_off_reg_deliver rax;
+  x_mov_imm64 rcx (-1);
+  x_store_disp r15 vm_off_pending_op rcx;
+  x_store_disp r15 vm_off_pending_arg rcx;
+  x_jmp "_vd_reload";
+
+  x_label "_vr_host_pending";
+  x_mov_imm64 rcx 1;
+  x_store_disp r15 vm_off_dirty rcx;
+  x_mov_imm64 rcx status_pending;
+  x_jmp "_vd_exit";
+
+  -- Deliver(rdi = val)
+  x_label "_vm_deliver";
+  x_test_rr r12 r12;
+  x_jz "_vd_normal";
+  x_sub_ri r12 1;
+  x_load_sib8 rax r13 r12;             -- kw
+  x_mov_rr rcx rax; x_and_ri rcx 3;    -- kt
+  x_mov_rr rdx rax; x_shr_ri rdx 2; x_and_ri rdx mask30; -- ka
+  x_cmp_ri rcx k_stem_first;
+  x_jz "_vd_s1";
+  x_cmp_ri rcx k_stem_second;
+  x_jz "_vd_s2";
+  -- k_go or k_fork_after_first: run(val, ka)
+  x_mov_rr rsi rdx;
+  x_jmp "_vm_run";
+  x_label "_vd_s1";
+  x_shr_ri rax 32;                     -- kb
+  x_mov_rr r8 rdi; x_shl_ri r8 2; x_or_ri r8 k_stem_second;
+  x_store_sib8 r13 r12 r8;
+  x_add_ri r12 1;
+  x_mov_rr rdi rdx;
+  x_mov_rr rsi rax;
+  x_jmp "_vm_run";
+  x_label "_vd_s2";
+  x_mov_rr rsi rdi;
+  x_mov_rr rdi rdx;
+  x_jmp "_vm_run";
+
+  x_label "_vd_normal";
+  x_store_disp r15 vm_off_top rbp;
+  x_store_disp r15 vm_off_sp r12;
+  x_store_disp r15 vm_off_fuel rbx;
+  x_store_disp r15 vm_off_res_h rdi;
+  x_store_disp r15 vm_off_reg_f rdi;
+  x_mov_imm64 rcx (-1);
+  x_store_disp r15 vm_off_reg_deliver rcx;
+  x_mov_imm64 rcx status_normal;
+  x_jmp "_vd_exit";
+
+  x_label "_vr_fuel_out";
+  x_store_disp r15 vm_off_top rbp;
+  x_store_disp r15 vm_off_sp r12;
+  x_mov_imm64 rcx 0;
+  x_store_disp r15 vm_off_fuel rcx;
+  x_store_disp r15 vm_off_reg_f rdi;
+  x_store_disp r15 vm_off_reg_x rsi;
+  x_mov_imm64 rcx (-1);
+  x_store_disp r15 vm_off_reg_deliver rcx;
+  x_mov_imm64 rcx status_fuel_exhausted;
+  x_jmp "_vd_exit";
+
+  x_label "_vr_gc";
+  x_store_disp r15 vm_off_top rbp;
+  x_store_disp r15 vm_off_sp r12;
+  x_store_disp r15 vm_off_fuel rbx;
+  x_store_disp r15 vm_off_reg_f rdi;
+  x_store_disp r15 vm_off_reg_x rsi;
+  x_mov_imm64 rcx (-1);
+  x_store_disp r15 vm_off_reg_deliver rcx;
+  x_call "_vm_compact_bfs";
+  x_jmp "_vd_reload";
+
+  x_label "_vr_stk";
+  x_store_disp r15 vm_off_top rbp;
+  x_store_disp r15 vm_off_sp r12;
+  x_store_disp r15 vm_off_fuel rbx;
+  x_store_disp r15 vm_off_reg_f rdi;
+  x_store_disp r15 vm_off_reg_x rsi;
+  x_mov_imm64 rcx (-1);
+  x_store_disp r15 vm_off_reg_deliver rcx;
+  x_load_disp rax r15 vm_off_k_cap;
+  x_cmp_ri rax 16777216;
+  x_jge "_vr_stk_ovf";
+  x_call "_vm_grow_stack";
+  x_jmp "_vd_reload";
+  x_label "_vr_stk_ovf";
+  x_mov_abs64 rax "_err_stk"; x_store_disp r15 vm_off_err_ptr rax;
+  x_mov_imm64 rax 14; x_store_disp r15 vm_off_err_len rax;
+  x_mov_imm64 rcx status_stack_overflow;
+  x_jmp "_vd_exit";
+
+  x_label "_vr_mat";
+  x_store_disp r15 vm_off_top rbp;
+  x_store_disp r15 vm_off_sp r12;
+  x_store_disp r15 vm_off_fuel rbx;
+  x_store_disp r15 vm_off_reg_f rdi;
+  x_store_disp r15 vm_off_reg_x rsi;
+  x_mov_imm64 rcx (-1);
+  x_store_disp r15 vm_off_reg_deliver rcx;
+  x_load_sib8 rax r14 rdi;
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_ext;
+  x_jnz "_vrm_fork";
+  x_call "_vm_materialize_one";
+  x_store_disp r15 vm_off_reg_f rax;
+  x_jmp "_vd_reload";
+  x_label "_vrm_fork";
+  x_mov_rr r8 rax; x_shr_ri r8 2; x_and_ri r8 mask30;
+  x_mov_rr r9 rax; x_shr_ri r9 32;
+  x_load_sib8 rcx r14 r8;
+  x_and_ri rcx 3;
+  x_cmp_ri rcx tag_ext;
+  x_jnz "_vrm_x";
+  x_push r9;
+  x_mov_rr rdi r8; x_call "_vm_materialize_one";
+  x_mov_rr rdi rax; x_pop rsi;
+  x_call "_vm_alloc_fork";
+  x_store_disp r15 vm_off_reg_f rax;
+  x_jmp "_vd_reload";
+  x_label "_vrm_x";
+  x_mov_rr rdi rsi; x_call "_vm_materialize_one";
+  x_store_disp r15 vm_off_reg_x rax;
+  x_jmp "_vd_reload";
+
+  x_label "_vr_trapped";
+  x_mov_imm64 rcx status_trapped;
+
+  x_label "_vd_exit";
+  x_store_disp r15 vm_off_status rcx;
+  x_pop r8;                            -- fuel0
+  x_load_disp rax r15 vm_off_fuel;
+  x_sub_rr r8 rax;                     -- used = fuel0 - fuel
+  x_load_disp r9 r15 vm_off_steps;
+  x_add_rr r9 r8;
+  x_store_disp r15 vm_off_steps r9;
+  x_mov_rr rax rcx;                    -- return status
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx;
+  x_ret;
+
+  -- _vm_start(rdi = vm*, rsi = prog_h, rdx = arg_h, rcx = fuel) -> rax = status
+  x_label "_vm_start";
+  x_push r15;
+  x_mov_rr r15 rdi;
+  x_store_disp r15 vm_off_reg_f rsi;
+  x_store_disp r15 vm_off_reg_x rdx;
+  x_mov_imm64 r8 (-1);
+  x_store_disp r15 vm_off_reg_deliver r8;
+  x_store_disp r15 vm_off_pending_op r8;
+  x_store_disp r15 vm_off_pending_arg r8;
+  x_mov_imm64 r8 0;
+  x_store_disp r15 vm_off_sp r8;
+  x_store_disp r15 vm_off_steps r8;
+  x_store_disp r15 vm_off_dirty r8;
+  x_store_disp r15 vm_off_status r8;
+  x_store_disp r15 vm_off_fuel rcx;
+  x_call "_vm_drive";
+  x_pop r15;
+  x_ret;
+
+  -- _vm_continue(rdi = vm*, rsi = fuel) -> rax = status
+  x_label "_vm_continue";
+  x_push r15;
+  x_mov_rr r15 rdi;
+  x_store_disp r15 vm_off_fuel rsi;
+  x_mov_imm64 r8 status_running;
+  x_store_disp r15 vm_off_status r8;
+  x_call "_vm_drive";
+  x_pop r15;
+  x_ret;
+
+  -- _vm_resume(rdi = vm*, rsi = reply_h, rdx = fuel) -> rax = status
+  x_label "_vm_resume";
+  x_push r15;
+  x_mov_rr r15 rdi;
+  x_store_disp r15 vm_off_reg_deliver rsi;
+  x_mov_imm64 r8 (-1);
+  x_store_disp r15 vm_off_pending_op r8;
+  x_store_disp r15 vm_off_pending_arg r8;
+  x_store_disp r15 vm_off_fuel rdx;
+  x_mov_imm64 r8 status_running;
+  x_store_disp r15 vm_off_status r8;
+  x_call "_vm_drive";
+  x_pop r15;
+  x_ret
+]
+
+-- Keep vm_engine_core here: _vm_exec_pure is defined there, and
+-- asm_find_fast resolves a missing label to 0, emitting `call 0x0`
+-- instead of failing assembly (SIGSEGV on the first pure primitive).
+
+-- ── Native x86-64 Merkle-Authenticated Jets (`ext_jet`) ─────────────────────
+
+def vm_jets_code = asm_pack_items [
+  -- _jet_eq_fast(rdi = a, rsi = b) -> rax = 1/0 (r15 = vm*)
+  -- Fast path: identical handle, both ExtInt, both ExtBytes, else _vm_tree_eq.
+  x_label "_jet_eq_fast";
+  x_cmp_rr rdi rsi; x_jz "_jef_yes";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 rdi;
+  x_load_sib8 rdx r8 rsi;
+  x_mov_rr rcx rax; x_and_ri rcx 31;
+  x_mov_rr r9 rdx;  x_and_ri r9 31;
+  x_cmp_rr rcx r9; x_jnz "_jef_slow";
+  x_cmp_ri rcx 7; x_jnz "_jef_chk_bytes";
+  -- Both ExtInt!
+  x_shr_ri rax 5; x_shr_ri rdx 5;
+  x_load_disp r8 r15 vm_off_ints;
+  x_load_sib8 r10 r8 rax;
+  x_load_sib8 r11 r8 rdx;
+  x_cmp_rr r10 r11; x_jz "_jef_yes";
+  x_mov_imm64 rax 0; x_ret;
+  x_label "_jef_chk_bytes";
+  x_cmp_ri rcx 11; x_jnz "_jef_slow";
+  -- Both ExtBytes!
+  x_shr_ri rax 5; x_shr_ri rdx 5;
+  x_load_disp r8 r15 vm_off_b_len;
+  x_load_sib8 r10 r8 rax;
+  x_load_sib8 r11 r8 rdx;
+  x_cmp_rr r10 r11; x_jnz "_jef_no";
+  x_load_disp r8 r15 vm_off_b_off;
+  x_load_sib8 rdi r8 rax;
+  x_load_sib8 rsi r8 rdx;
+  x_load_disp r9 r15 vm_off_b_buf;
+  x_add_rr rdi r9; x_add_rr rsi r9;
+  x_mov_rr rdx r10;
+  x_jmp "_memeq_bytes";
+  x_label "_jef_slow";
+  x_jmp "_vm_tree_eq";
+  x_label "_jef_yes";
+  x_mov_imm64 rax 1; x_ret;
+  x_label "_jef_no";
+  x_mov_imm64 rax 0; x_ret;
+
+  -- _vm_exec_jet(rdi = jet_id, rsi = arg_h, rdx = canon_h) -> rax = res_h | -2 (fallback) | -1 (trap)
+  x_label "_vm_exec_jet";
+  -- Check if partial 2-arg jet (bit 26 set)
+  x_test_ri rdi 67108864;
+  x_jnz "_vej_partial_apply";
+
+  -- Direct arity-1 built-in jets: 1=list_len, 2=list_rev
+  x_cmp_ri rdi 1; x_jz "_jet_list_len";
+  x_cmp_ri rdi 2; x_jz "_jet_list_rev";
+
+  -- AOT user jets: jet_id >= 1000, arity = (jet_id >> 16) & 7, slot = (jet_id & 0xFFFF) - 1000
+  x_cmp_ri rdi 1000; x_jl "_vej_chk_arity2";
+  x_mov_rr rcx rdi; x_shr_ri rcx 16; x_and_ri rcx 7; -- arity (1..4)
+  x_cmp_ri rcx 1; x_jz "_vej_aot_1";
+  x_cmp_ri rcx 2; x_jz "_vej_chk_arity2";
+  x_cmp_ri rcx 3; x_jz "_vej_aot_3";
+  x_cmp_ri rcx 4; x_jz "_vej_aot_4";
+  x_jmp "_vej_fb";
+
+  x_label "_vej_aot_1";
+  -- Arity-1 AOT call: rdi = arg1 -> _aot_trampolines[slot]
+  x_and_ri rdi 65535; x_sub_ri rdi 1000;
+  x_shl_ri rdi 3;
+  x_mov_abs64 r10 "_aot_trampolines";
+  x_add_rr r10 rdi;
+  x_mov_rr rdi rsi;                    -- arg1
+  x_jmp_r r10;
+
+  x_label "_vej_aot_3";
+  -- Saturated arity-3 AOT call: top 2 frames must be k_go(0) or k_fork_after_first(3)
+  -- Commit sp -= 2 ONLY if jet succeeds (rax >= 0), preserving all frames on GC/fallback!
+  x_load_disp r8 r15 vm_off_sp;
+  x_cmp_ri r8 2; x_jl "_vej_fb";
+  x_load_disp r9 r15 vm_off_stack;
+  x_mov_rr r10 r8; x_sub_ri r10 1;
+  x_load_sib8 rax r9 r10;              -- frame1 (arg2)
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_test_rr rcx rcx; x_jz "_va3_f1_ok";
+  x_cmp_ri rcx k_fork_after_first; x_jnz "_vej_fb";
+  x_label "_va3_f1_ok";
+  x_sub_ri r10 1;
+  x_load_sib8 r11 r9 r10;              -- frame2 (arg3)
+  x_mov_rr rcx r11; x_and_ri rcx 3;
+  x_test_rr rcx rcx; x_jz "_va3_f2_ok";
+  x_cmp_ri rcx k_fork_after_first; x_jnz "_vej_fb";
+  x_label "_va3_f2_ok";
+  x_and_ri rdi 65535; x_sub_ri rdi 1000;
+  x_shl_ri rdi 3;
+  x_mov_abs64 r10 "_aot_trampolines";
+  x_add_rr r10 rdi;
+  x_mov_rr rdi rsi;                    -- arg1
+  x_mov_rr rsi rax; x_shr_ri rsi 2; x_and_ri rsi mask30; -- arg2
+  x_mov_rr rdx r11; x_shr_ri rdx 2; x_and_ri rdx mask30; -- arg3
+  x_sub_ri rsp 8;
+  x_call_r r10;
+  x_add_ri rsp 8;
+  x_cmp_ri rax 0; x_jl "_va3_ret";
+  x_load_disp r8 r15 vm_off_sp;
+  x_sub_ri r8 2;
+  x_store_disp r15 vm_off_sp r8;
+  x_label "_va3_ret";
+  x_ret;
+
+  x_label "_vej_aot_4";
+  -- Saturated arity-4 AOT call: top 3 frames must be k_go(0) or k_fork_after_first(3)
+  -- Commit sp -= 3 ONLY if jet succeeds (rax >= 0), preserving all frames on GC/fallback!
+  x_load_disp r8 r15 vm_off_sp;
+  x_cmp_ri r8 3; x_jl "_vej_fb";
+  x_load_disp r9 r15 vm_off_stack;
+  x_mov_rr r10 r8; x_sub_ri r10 1;
+  x_load_sib8 rax r9 r10;              -- frame1 (arg2)
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_test_rr rcx rcx; x_jz "_va4_f1_ok";
+  x_cmp_ri rcx k_fork_after_first; x_jnz "_vej_fb";
+  x_label "_va4_f1_ok";
+  x_sub_ri r10 1;
+  x_load_sib8 r11 r9 r10;              -- frame2 (arg3)
+  x_mov_rr rcx r11; x_and_ri rcx 3;
+  x_test_rr rcx rcx; x_jz "_va4_f2_ok";
+  x_cmp_ri rcx k_fork_after_first; x_jnz "_vej_fb";
+  x_label "_va4_f2_ok";
+  x_sub_ri r10 1;
+  x_load_sib8 rdx r9 r10;              -- frame3 (arg4)
+  x_mov_rr rcx rdx; x_and_ri rcx 3;
+  x_test_rr rcx rcx; x_jz "_va4_f3_ok";
+  x_cmp_ri rcx k_fork_after_first; x_jnz "_vej_fb";
+  x_label "_va4_f3_ok";
+  x_and_ri rdi 65535; x_sub_ri rdi 1000;
+  x_shl_ri rdi 3;
+  x_mov_abs64 r10 "_aot_trampolines";
+  x_add_rr r10 rdi;
+  x_mov_rr rdi rsi;                    -- arg1
+  x_mov_rr rsi rax; x_shr_ri rsi 2; x_and_ri rsi mask30; -- arg2
+  x_mov_rr rcx rdx; x_shr_ri rcx 2; x_and_ri rcx mask30; -- arg4
+  x_mov_rr rdx r11; x_shr_ri rdx 2; x_and_ri rdx mask30; -- arg3
+  x_sub_ri rsp 8;
+  x_call_r r10;
+  x_add_ri rsp 8;
+  x_cmp_ri rax 0; x_jl "_va4_ret";
+  x_load_disp r8 r15 vm_off_sp;
+  x_sub_ri r8 3;
+  x_store_disp r15 vm_off_sp r8;
+  x_label "_va4_ret";
+  x_ret;
+
+  -- Direct arity-2 jets (built-in 3..7 and AOT arity-2): check top of continuation stack!
+  x_label "_vej_chk_arity2";
+  x_load_disp r8 r15 vm_off_sp;
+  x_test_rr r8 r8; x_jz "_vej_fb";
+  x_sub_ri r8 1;
+  x_load_disp r9 r15 vm_off_stack;
+  x_load_sib8 r10 r9 r8;               -- top frame kw
+  x_mov_rr rcx r10; x_and_ri rcx 3;    -- kt
+  x_test_rr rcx rcx;                   -- kt == k_go (0)?
+  x_jz "_vej_sat_pop";
+  x_cmp_ri rcx k_fork_after_first;     -- kt == k_fork_after_first (3)?
+  x_jnz "_vej_chk_s1";
+  x_label "_vej_sat_pop";
+  -- Saturated k_go/k_fork_after_first(arg2): dispatch 2-arg jet, pop frame ONLY on rax >= 0!
+  x_shr_ri r10 2; x_and_ri r10 mask30; -- arg2
+  x_mov_rr rdx r10;                    -- rdi=jet_id, rsi=arg1, rdx=arg2
+  x_sub_ri rsp 8;
+  x_call "_vej_arity2";
+  x_add_ri rsp 8;
+  x_cmp_ri rax 0; x_jl "_vej_sat_ret";
+  x_load_disp r8 r15 vm_off_sp;
+  x_sub_ri r8 1;
+  x_store_disp r15 vm_off_sp r8;
+  x_label "_vej_sat_ret";
+  x_ret;
+
+  x_label "_vej_chk_s1";
+  x_cmp_ri rcx k_stem_first; x_jnz "_vej_fb";
+  -- Guaranteed unobservable curried call S(f a) b env: allocate Fork(canon_h, arg1) + partial ext_jet!
+  x_push rdi;
+  x_mov_rr rdi rdx;                    -- canon_h
+  -- rsi is already arg1
+  x_call "_vm_alloc_fork";             -- rax = Fork(canon_h, arg1)
+  x_pop rdi;
+  x_or_ri rdi 67108864;                -- set bit 26 (partial jet)
+  x_mov_rr rsi rax;
+  x_jmp "_vm_alloc_jet";
+
+  x_label "_vej_partial_apply";
+  -- rdi = base_id | (1<<26), rsi = arg2, rdx = Fork(canon_f, arg1)
+  x_and_ri rdi 67108863;               -- base_id
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 r9 r8 rdx;               -- Fork word
+  x_shr_ri r9 32;                      -- arg1
+  x_mov_rr rdx rsi;                    -- arg2
+  x_mov_rr rsi r9;                     -- arg1
+  -- fall through to _vej_arity2(rdi=base_id, rsi=arg1, rdx=arg2)
+
+  x_label "_vej_arity2";
+  x_cmp_ri rdi 3; x_jz "_jet_kv_get";
+  x_cmp_ri rdi 4; x_jz "_jet_kv_has";
+  x_cmp_ri rdi 5; x_jz "_jet_list_mem";
+  x_cmp_ri rdi 6; x_jz "_jet_bytes_cmp";
+  x_cmp_ri rdi 7; x_jz "_jet_list_append";
+  x_cmp_ri rdi 1000; x_jl "_vej_fb";
+  x_and_ri rdi 65535; x_sub_ri rdi 1000;
+  x_shl_ri rdi 3;
+  x_mov_abs64 r10 "_aot_trampolines";
+  x_add_rr r10 rdi;
+  x_mov_rr rdi rsi;                    -- arg1
+  x_mov_rr rsi rdx;                    -- arg2
+  x_jmp_r r10;
+  x_label "_vej_fb";
+  x_mov_imm64 rax (-2);
+  x_ret;
+
+  -- Jet 1: list_len(rsi = xs) -> PackInt
+  x_label "_jet_list_len";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_mov_imm64 rcx 0;
+  x_label "_jll_loop";
+  x_load_sib8 rax r8 rsi;
+  x_mov_rr rdx rax; x_and_ri rdx 3;
+  x_test_rr rdx rdx; x_jz "_jll_done";
+  x_cmp_ri rdx tag_fork; x_jnz "_vej_fb";
+  x_add_ri rcx 1;
+  x_shr_ri rax 32;
+  x_mov_rr rsi rax;
+  x_jmp "_jll_loop";
+  x_label "_jll_done";
+  x_mov_rr rdi rcx;
+  x_jmp "_vm_alloc_int";
+
+  -- Jet 2: list_rev(rsi = xs) -> reversed list
+  x_label "_jet_list_rev";
+  x_push rbx; x_push r12;
+  x_mov_rr r12 rsi;                    -- cur
+  x_mov_imm64 rbx 0;                   -- acc = Leaf
+  x_label "_jlr_loop";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r12;
+  x_mov_rr rdx rax; x_and_ri rdx 3;
+  x_test_rr rdx rdx; x_jz "_jlr_done";
+  x_cmp_ri rdx tag_fork; x_jnz "_jlr_fb";
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30; -- head
+  x_shr_ri rax 32; x_mov_rr r12 rax;                      -- tail
+  x_mov_rr rsi rbx;
+  x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_jmp "_jlr_loop";
+  x_label "_jlr_done";
+  x_mov_rr rax rbx;
+  x_pop r12; x_pop rbx; x_ret;
+  x_label "_jlr_fb";
+  x_mov_imm64 rax (-2);
+  x_pop r12; x_pop rbx; x_ret;
+
+  -- Jet 3: kv_get(rsi = key, rdx = kvs) -> <"some" | v> | <"none" |>
+  x_label "_jet_kv_get";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_rr r12 rsi;                    -- key
+  x_mov_rr r13 rdx;                    -- cur
+  x_label "_jkg_loop";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r13;
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_test_rr rcx rcx; x_jz "_jkg_none";
+  x_cmp_ri rcx tag_fork; x_jnz "_jkg_fb";
+  x_mov_rr rbx rax; x_shr_ri rbx 2; x_and_ri rbx mask30; -- entry
+  x_shr_ri rax 32; x_mov_rr r13 rax;                      -- tail
+  x_load_sib8 r9 r8 rbx;                                  -- entry word
+  x_mov_rr rcx r9; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_fork; x_jnz "_jkg_fb";                 -- malformed entry -> fallback!
+  x_mov_rr rdi r9; x_shr_ri rdi 2; x_and_ri rdi mask30;   -- k
+  x_mov_rr rbx r9; x_shr_ri rbx 32;                       -- v
+  x_mov_rr rsi r12;                                       -- key
+  x_call "_jet_eq_fast";
+  x_test_rr rax rax; x_jz "_jkg_loop";
+  -- Hit! Build <"some" | v> = Fork("some", Fork(v, Leaf))
+  x_mov_rr rdi rbx; x_mov_imm64 rsi 0;
+  x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_mov_abs64 rdi "_str_some"; x_mov_imm64 rsi 4;
+  x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdi rax; x_mov_rr rsi rbx;
+  x_call "_vm_alloc_fork";
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_jkg_none";
+  -- Build <"none" |> = Fork("none", Leaf)
+  x_mov_abs64 rdi "_str_none"; x_mov_imm64 rsi 4;
+  x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdi rax; x_mov_imm64 rsi 0;
+  x_call "_vm_alloc_fork";
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_jkg_fb";
+  x_mov_imm64 rax (-2);
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- Jet 4: kv_has(rsi = key, rdx = kvs) -> 1 (true) | 0 (false)
+  x_label "_jet_kv_has";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_rr r12 rsi;                    -- key
+  x_mov_rr r13 rdx;                    -- cur
+  x_label "_jkh_loop";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r13;
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_test_rr rcx rcx; x_jz "_jkh_false";
+  x_cmp_ri rcx tag_fork; x_jnz "_jkh_fb";
+  x_mov_rr rbx rax; x_shr_ri rbx 2; x_and_ri rbx mask30;
+  x_shr_ri rax 32; x_mov_rr r13 rax;
+  x_load_sib8 r9 r8 rbx;
+  x_mov_rr rcx r9; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_fork; x_jnz "_jkh_fb";
+  x_mov_rr rdi r9; x_shr_ri rdi 2; x_and_ri rdi mask30;
+  x_mov_rr rsi r12;
+  x_call "_jet_eq_fast";
+  x_test_rr rax rax; x_jz "_jkh_loop";
+  x_mov_imm64 rax 1;
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_jkh_false";
+  x_mov_imm64 rax 0;
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_jkh_fb";
+  x_mov_imm64 rax (-2);
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- Jet 5: list_mem(rsi = x, rdx = xs) -> 1 (true) | 0 (false)
+  x_label "_jet_list_mem";
+  x_push r12; x_push r13;
+  x_mov_rr r12 rsi;                    -- x
+  x_mov_rr r13 rdx;                    -- cur
+  x_label "_jlm_loop";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r13;
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_test_rr rcx rcx; x_jz "_jlm_false";
+  x_cmp_ri rcx tag_fork; x_jnz "_jlm_fb";
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30;
+  x_shr_ri rax 32; x_mov_rr r13 rax;
+  x_mov_rr rsi r12;
+  x_call "_jet_eq_fast";
+  x_test_rr rax rax; x_jz "_jlm_loop";
+  x_mov_imm64 rax 1;
+  x_pop r13; x_pop r12; x_ret;
+  x_label "_jlm_false";
+  x_mov_imm64 rax 0;
+  x_pop r13; x_pop r12; x_ret;
+  x_label "_jlm_fb";
+  x_mov_imm64 rax (-2);
+  x_pop r13; x_pop r12; x_ret;
+
+  -- Jet 6: bytes_cmp(rsi = a, rdx = b) -> PackInt (-1 | 0 | 1)
+  x_label "_jet_bytes_cmp";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_mov_rr r12 rsi; x_mov_rr r13 rdx;
+  x_mov_rr rdi r12; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_jbc_fb";
+  x_mov_rr r12 rax;                    -- idx_a
+  x_mov_rr rdi r13; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_jbc_fb";
+  x_mov_rr r13 rax;                    -- idx_b
+  x_load_disp r8 r15 vm_off_b_len;
+  x_load_sib8 rbx r8 r12;              -- la
+  x_load_sib8 r14 r8 r13;              -- lb
+  x_load_disp r8 r15 vm_off_b_off;
+  x_load_sib8 rdi r8 r12;
+  x_load_sib8 rsi r8 r13;
+  x_load_disp r9 r15 vm_off_b_buf;
+  x_add_rr rdi r9;                     -- pa
+  x_add_rr rsi r9;                     -- pb
+  x_mov_rr rdx rbx;
+  x_cmp_rr r14 rdx; x_jge "_jbc_min_ok";
+  x_mov_rr rdx r14;
+  x_label "_jbc_min_ok";               -- rdx = min(la, lb)
+  x_mov_imm64 rcx 0;
+  x_label "_jbc_loop";
+  x_cmp_rr rcx rdx; x_jge "_jbc_lens";
+  x_load_u8_sib1 rax rdi rcx;
+  x_load_u8_sib1 r8 rsi rcx;
+  x_cmp_rr rax r8; x_jnz "_jbc_diff";
+  x_add_ri rcx 1;
+  x_jmp "_jbc_loop";
+  x_label "_jbc_diff";
+  x_jl "_jbc_lt";
+  x_mov_imm64 rdi 1; x_jmp "_jbc_ret";
+  x_label "_jbc_lens";
+  x_cmp_rr rbx r14;
+  x_jl "_jbc_lt";
+  x_jg "_jbc_gt";
+  x_mov_imm64 rdi 0; x_jmp "_jbc_ret";
+  x_label "_jbc_gt";
+  x_mov_imm64 rdi 1; x_jmp "_jbc_ret";
+  x_label "_jbc_lt";
+  x_mov_imm64 rdi (-1);
+  x_label "_jbc_ret";
+  x_call "_vm_alloc_int";
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_jbc_fb";
+  x_mov_imm64 rax (-2);
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- Jet 7: list_append(rsi = xs, rdx = ys) -> xs ++ ys
+  x_label "_jet_list_append";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_rr r12 rsi;                    -- cur = xs
+  x_mov_rr r13 rdx;                    -- ys
+  -- Fast empty check: xs == Leaf -> return ys
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r12;
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_test_rr rcx rcx; x_jz "_jla_empty";
+  -- Pass 1: reverse xs into rbx
+  x_mov_imm64 rbx 0;
+  x_label "_jla_rev1";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r12;
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_test_rr rcx rcx; x_jz "_jla_rev2_start";
+  x_cmp_ri rcx tag_fork; x_jnz "_jla_fb";
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30;
+  x_shr_ri rax 32; x_mov_rr r12 rax;
+  x_mov_rr rsi rbx;
+  x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_jmp "_jla_rev1";
+  -- Pass 2: reverse rbx onto r13 (ys)
+  x_label "_jla_rev2_start";
+  x_mov_rr r12 rbx;
+  x_mov_rr rbx r13;
+  x_label "_jla_rev2";
+  x_test_rr r12 r12; x_jz "_jla_done";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r12;
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30;
+  x_shr_ri rax 32; x_mov_rr r12 rax;
+  x_mov_rr rsi rbx;
+  x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_jmp "_jla_rev2";
+  x_label "_jla_empty";
+  x_mov_rr rax r13;
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_jla_done";
+  x_mov_rr rax rbx;
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_jla_fb";
+  x_mov_imm64 rax (-2);
+  x_pop r13; x_pop r12; x_pop rbx; x_ret
+]
+
+export def tcvm_vm_code =
+  list_concat [
+    vm_pure_prims_int;
+    vm_pure_prims_bytes;
+    vm_tree_state_code;
+    vm_engine_core;
+    vm_jets_code;
+    vm_hot_loop_code
+  ]
+
+export def tcvm_vm_rodata = vm_rodata
+
+spec tcvm_vm_code
+  "Pure-Tuna x86-64 explicit-stack, fuel-bounded Tree-Calculus VM, 26 pure primitives, and tree.step."
+  status implemented
+  caps []
+  accept "Assembles vm_hot_loop_code + vm_rodata cleanly" =
+    match asm_assemble_fast 4096 (list_concat [vm_hot_loop_code; vm_rodata]) with
+    | <"ok" | bs, _, tbl> ->
+        prim("bytes.len", bs) > 400
+        && asm_find_fast tbl "_vm_drive" >= 4096
+        && asm_find_fast tbl "_vm_start" >= 4096
+        && asm_find_fast tbl "_vm_resume" >= 4096
+    | _ -> false

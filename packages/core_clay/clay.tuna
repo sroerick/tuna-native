@@ -1,0 +1,288 @@
+-- core/clay: Pure Tuna HTML/HTMX UI Emitter & XSS-Safe Escaping over PackBytes.
+-- Ported from tc/tuna/clay_core.tuna and upgraded to native PackBytes + core/std.
+
+import "core/std" [list_map, list_filter, bytes_join, bytes_contains]
+
+spec to_htmx
+  "Pure Tuna HTML escaping, Clay layout props styling, and HTMX UI emission over PackBytes (caps [])."
+  status implemented
+  caps []
+  accept "html_escape neutralizes XSS metacharacters" =
+    html_escape "<script>alert(\"a&b'c\")</script>"
+      == "&lt;script&gt;alert(&quot;a&amp;b&#39;c&quot;)&lt;/script&gt;"
+  accept "renders Clay container, heading, badge, and HTMX button" =
+    let p = <"props" | "8", "12", "grow", "", "#111", "#eee", "#333", "", ""> in
+    let ui =
+      <"container" | "col", p, [
+        <"heading" | "Tuna & Friends", <"props" | "", "", "", "", "", "", "", "", "">>;
+        <"badge" | "ok", <"props" | "", "", "", "", "#0a0", "#fff", "", "", "">>;
+        <"button" | "Run", "run_job", <"props" | "", "", "", "", "", "", "", "", "#out">>
+      ]>
+    in
+    let html = to_htmx ui in
+    bytes_contains html "display:flex;flex-direction:column;gap:8px;padding:12px"
+    && bytes_contains html "Tuna &amp; Friends"
+    && bytes_contains html "hx-post=\"/act/run_job\""
+    && bytes_contains html "hx-target=\"#out\""
+  accept "props builders and XSS-safe page/form/link helpers" =
+    let p = props_empty |> with_gap "12" |> with_pad "16" |> with_bg "#111" |> with_fg "#eee" in
+    let page =
+      page_shell "Notes <HQ>" (link "/notes" "Notes")
+        (form_post "/notes/a"
+          (input_text "title" "A&B" "Title" ++ textarea "body" "<script>")
+          "Save")
+    in
+    style_of_props "" p == "padding:16px;background:#111;color:#eee"
+    && bytes_contains page "<title>Notes &lt;HQ&gt;</title>"
+    && bytes_contains page "action=\"/notes/a\""
+    && bytes_contains page "value=\"A&amp;B\""
+    && bytes_contains page "&lt;script&gt;</textarea>"
+  accept "generic inspectable DOM trees and declarative interactive widgets escape safely" =
+    let dom =
+      dom_el "section" [<"class", "pane">; <"data-x", "a&b">] [
+        dom_el "h3" [] [dom_txt "Psalm <56>"];
+        dom_el "input" [<"type", "text">; <"value", "x\"y">] [];
+        widget_tabs "chart" [<"chart", <"Chart", "/p/1?lens=chart">>; <"tab", <"Tab", "/p/1?lens=tab">>]
+      ]
+    in
+    let html = emit_dom dom in
+    bytes_contains html "<section class=\"pane\" data-x=\"a&amp;b\">"
+    && bytes_contains html "<h3>Psalm &lt;56&gt;</h3>"
+    && bytes_contains html "<input type=\"text\" value=\"x&quot;y\">"
+    && bytes_contains html "data-lens=\"chart\""
+    && bytes_contains html "is-active"
+
+-- --- 1. Native PackBytes HTML Escaping ---
+
+def html_esc_byte b =
+  match b with
+  | 38 -> <"some" | "&amp;">
+  | 60 -> <"some" | "&lt;">
+  | 62 -> <"some" | "&gt;">
+  | 34 -> <"some" | "&quot;">
+  | 39 -> <"some" | "&#39;">
+  | _  -> <"none" |>
+
+export def html_escape s =
+  let n = prim("bytes.len", s) in
+  let rec go st =
+    match st with
+    | <"s" | start, i, acc> ->
+        (match i >= n with
+         | true -> acc ++ prim("bytes.slice", s, start, n - start)
+         | false ->
+             let b = prim("bytes.at", s, i) in
+             (match html_esc_byte b with
+              | <"some" | esc> ->
+                  let chunk = prim("bytes.slice", s, start, i - start) in
+                  go <"s" | i + 1, i + 1, acc ++ chunk ++ esc>
+              | _ -> go <"s" | start, i + 1, acc>))
+    | _ -> ""
+  in
+  go <"s" | 0, 0, "">
+
+-- --- 2. Generic HTML Element Helpers ---
+
+export def el tag attrs body =
+  match attrs with
+  | "" -> "<" ++ tag ++ ">" ++ body ++ "</" ++ tag ++ ">"
+  | _  -> "<" ++ tag ++ " " ++ attrs ++ ">" ++ body ++ "</" ++ tag ++ ">"
+
+export def void_el tag attrs =
+  match attrs with
+  | "" -> "<" ++ tag ++ ">"
+  | _  -> "<" ++ tag ++ " " ++ attrs ++ ">"
+
+-- --- 3. Clay Props Styling & HTMX Attributes ---
+-- props = <"props" | gap_s, pad_s, w_s, h_s, bg, fg, border, on_click, target>
+
+export def style_of_props extra p =
+  match p with
+  | <"props" | _, pad_s, w_s, h_s, bg, fg, border, _, _> ->
+      let p_pad = match pad_s with | "" -> "" | "0" -> "" | v -> "padding:" ++ v ++ "px" in
+      let p_bg  = match bg with | "" -> "" | v -> "background:" ++ v in
+      let p_fg  = match fg with | "" -> "" | v -> "color:" ++ v in
+      let p_bd  = match border with | "" -> "" | v -> "border:1px solid " ++ v in
+      let p_w   = match w_s with | "grow" -> "flex:1" | "fit" -> "" | "" -> "" | v -> "width:" ++ v ++ "px" in
+      let p_h   = match h_s with | "grow" -> "" | "fit" -> "" | "" -> "" | v -> "height:" ++ v ++ "px" in
+      [ extra; p_pad; p_bg; p_fg; p_bd; p_w; p_h ]
+      |> list_filter (fn s -> s != "")
+      |> bytes_join ";"
+  | _ -> extra
+
+export def hx_attrs p =
+  match p with
+  | <"props" | _, _, _, _, _, _, _, "", _> -> ""
+  | <"props" | _, _, _, _, _, _, _, act, tgt> ->
+      let t_attr =
+        match tgt with
+        | "" -> ""
+        | _  -> " hx-target=\"" ++ html_escape tgt ++ "\""
+      in
+      " hx-post=\"/act/" ++ html_escape act ++ "\" hx-swap=\"outerHTML\"" ++ t_attr
+  | _ -> ""
+
+-- --- 4. Clay Rose-Tree -> HTMX Renderer ---
+
+export def rec to_htmx node =
+  match node with
+  | <"container" | dir, p, kids> ->
+      let gap_s = match p with | <"props" | g, _, _, _, _, _, _, _, _> -> g | _ -> "8" in
+      let flex_dir = match dir with | "row" -> "row" | _ -> "column" in
+      let extra = "display:flex;flex-direction:" ++ flex_dir ++ ";gap:" ++ gap_s ++ "px" in
+      let inner = bytes_join "" (list_map to_htmx kids) in
+      "<div style=\"" ++ style_of_props extra p ++ "\"" ++ hx_attrs p ++ ">" ++ inner ++ "</div>"
+  | <"heading" | s, p> ->
+      "<h2 style=\"margin:0;" ++ style_of_props "" p ++ "\">" ++ html_escape s ++ "</h2>"
+  | <"text" | s, p> ->
+      "<span style=\"" ++ style_of_props "" p ++ "\">" ++ html_escape s ++ "</span>"
+  | <"badge" | s, p> ->
+      let extra = "display:inline-block;padding:2px 8px;border-radius:4px;font-weight:bold" in
+      "<span style=\"" ++ style_of_props extra p ++ "\">" ++ html_escape s ++ "</span>"
+  | <"button" | lbl, act, p> ->
+      let p' =
+        match p with
+        | <"props" | g, pd, w, h, bg, fg, bd, _, tgt> ->
+            <"props" | g, pd, w, h, bg, fg, bd, act, tgt>
+        | _ -> p
+      in
+      "<button style=\"cursor:pointer;" ++ style_of_props "" p' ++ "\"" ++ hx_attrs p' ++ ">" ++ html_escape lbl ++ "</button>"
+  | _ -> ""
+
+-- --- 5. Ergonomic Props Builders (zero 9-slot positional boilerplate) ---
+
+export def props_empty = <"props" | "", "", "", "", "", "", "", "", "">
+
+export def with_gap v p =
+  match p with | <"props" | _, pd, w, h, bg, fg, bd, oc, tgt> -> <"props" | v, pd, w, h, bg, fg, bd, oc, tgt> | _ -> p
+
+export def with_pad v p =
+  match p with | <"props" | g, _, w, h, bg, fg, bd, oc, tgt> -> <"props" | g, v, w, h, bg, fg, bd, oc, tgt> | _ -> p
+
+export def with_width v p =
+  match p with | <"props" | g, pd, _, h, bg, fg, bd, oc, tgt> -> <"props" | g, pd, v, h, bg, fg, bd, oc, tgt> | _ -> p
+
+export def with_bg v p =
+  match p with | <"props" | g, pd, w, h, _, fg, bd, oc, tgt> -> <"props" | g, pd, w, h, v, fg, bd, oc, tgt> | _ -> p
+
+export def with_fg v p =
+  match p with | <"props" | g, pd, w, h, bg, _, bd, oc, tgt> -> <"props" | g, pd, w, h, bg, v, bd, oc, tgt> | _ -> p
+
+export def with_border v p =
+  match p with | <"props" | g, pd, w, h, bg, fg, _, oc, tgt> -> <"props" | g, pd, w, h, bg, fg, v, oc, tgt> | _ -> p
+
+export def with_hx act tgt p =
+  match p with | <"props" | g, pd, w, h, bg, fg, bd, _, _> -> <"props" | g, pd, w, h, bg, fg, bd, act, tgt> | _ -> p
+
+-- --- 6. XSS-Safe Page, Navigation & Form Helpers ---
+
+export def link href label =
+  "<a href=\"" ++ html_escape href ++ "\" style=\"color:#93c5fd;text-decoration:none\">"
+  ++ html_escape label ++ "</a>"
+
+export def input_text name value placeholder =
+  "<input type=\"text\" name=\"" ++ html_escape name
+  ++ "\" value=\"" ++ html_escape value
+  ++ "\" placeholder=\"" ++ html_escape placeholder
+  ++ "\" style=\"padding:6px 8px;background:#18181b;color:#f4f4f5;border:1px solid #3f3f46;border-radius:4px;width:100%\">"
+
+export def input_password name placeholder =
+  "<input type=\"password\" name=\"" ++ html_escape name
+  ++ "\" placeholder=\"" ++ html_escape placeholder
+  ++ "\" style=\"padding:6px 8px;background:#18181b;color:#f4f4f5;border:1px solid #3f3f46;border-radius:4px;width:100%\">"
+
+export def input_hidden name value =
+  "<input type=\"hidden\" name=\"" ++ html_escape name
+  ++ "\" value=\"" ++ html_escape value ++ "\">"
+
+export def textarea name value =
+  "<textarea name=\"" ++ html_escape name
+  ++ "\" rows=\"10\" style=\"padding:8px;background:#18181b;color:#f4f4f5;border:1px solid #3f3f46;border-radius:4px;width:100%;font-family:monospace\">"
+  ++ html_escape value ++ "</textarea>"
+
+export def form_post action fields_html submit_label =
+  "<form method=\"POST\" action=\"" ++ html_escape action
+  ++ "\" style=\"display:flex;flex-direction:column;gap:8px\">"
+  ++ fields_html
+  ++ "<div><button type=\"submit\" style=\"padding:6px 14px;background:#2563eb;color:#fff;border:0;border-radius:4px;cursor:pointer\">"
+  ++ html_escape submit_label ++ "</button></div></form>"
+
+export def inline_action_form action fields_html label bg =
+  "<form method=\"POST\" action=\"" ++ html_escape action ++ "\" style=\"display:inline;margin-right:6px\">"
+  ++ fields_html
+  ++ "<button type=\"submit\" style=\"padding:3px 9px;background:" ++ html_escape bg
+  ++ ";color:#fff;border:0;border-radius:4px;cursor:pointer;font-size:12px\">"
+  ++ html_escape label ++ "</button></form>"
+
+export def page_shell title nav_html body_html =
+  "<!doctype html><html><head><meta charset=\"utf-8\"><title>"
+  ++ html_escape title
+  ++ "</title></head><body style=\"margin:0;background:#09090b;color:#f4f4f5;font-family:system-ui,sans-serif\">"
+  ++ "<header style=\"display:flex;gap:16px;align-items:center;padding:12px 20px;border-bottom:1px solid #27272a;background:#18181b\">"
+  ++ "<strong>Tomato Thrower HQ</strong>" ++ nav_html ++ "</header>"
+  ++ "<main style=\"max-width:960px;margin:24px auto;padding:0 20px\">"
+  ++ body_html ++ "</main></body></html>"
+
+-- --- 7. Generic Inspectable DOM Trees & Declarative Interactive Widgets ---
+
+export def dom_el tag attrs kids = <"el" | tag, attrs, kids>
+export def dom_txt s = <"txt" | s>
+export def dom_raw s = <"raw" | s>
+export def dom_frag kids = <"frag" | kids>
+
+def is_void_tag tag =
+  tag == "input" || tag == "br" || tag == "hr" || tag == "meta" || tag == "link"
+
+def emit_attr pair =
+  match pair with
+  | <k, v> -> " " ++ html_escape k ++ "=\"" ++ html_escape v ++ "\""
+  | _ -> ""
+
+export def rec emit_dom node =
+  match node with
+  | <"txt" | s> -> html_escape s
+  | <"raw" | s> -> s
+  | <"frag" | kids> -> bytes_join "" (list_map emit_dom kids)
+  | <"el" | tag, attrs, kids> ->
+      let attr_str = bytes_join "" (list_map emit_attr attrs) in
+      match is_void_tag tag with
+      | true -> "<" ++ html_escape tag ++ attr_str ++ ">"
+      | false ->
+          "<" ++ html_escape tag ++ attr_str ++ ">"
+          ++ bytes_join "" (list_map emit_dom kids)
+          ++ "</" ++ html_escape tag ++ ">"
+  | _ -> ""
+
+export def widget_tabs active_id items =
+  let tab_el = fn item ->
+    match item with
+    | <id, <label, href>> ->
+        let cls = match id == active_id with | true -> "fs-tab is-active" | false -> "fs-tab" in
+        dom_el "a" [<"class", cls>; <"href", href>; <"data-lens", id>; <"hx-get", href>; <"hx-target", "#fs-strip">; <"hx-swap", "outerHTML">] [dom_txt label]
+    | _ -> dom_frag []
+  in
+  dom_el "nav" [<"class", "fs-tabs">; <"role", "tablist">] (list_map tab_el items)
+
+export def widget_swipe active_name pages =
+  let page_el = fn item ->
+    match item with
+    | <name, body_dom> ->
+        let cls = match name == active_name with | true -> "fs-swipe-page is-active" | false -> "fs-swipe-page" in
+        dom_el "section" [<"class", cls>; <"data-page", name>] [body_dom]
+    | _ -> dom_frag []
+  in
+  dom_el "div" [<"class", "fs-swipe">; <"data-active-page", active_name>] (list_map page_el pages)
+
+export def widget_midi_score bpm parts_attr midi_href =
+  dom_el "div" [<"class", "fs-midi-score">; <"data-bpm", bpm>; <"data-parts", parts_attr>] [
+    dom_el "button" [<"type", "button">; <"class", "fs-btn fs-midi-play">] [dom_txt "Play score"];
+    dom_el "a" [<"class", "fs-btn">; <"download", "score.mid">; <"href", midi_href>] [dom_txt "MIDI ↓"]
+  ]
+
+export def widget_code_editor name action_url source =
+  dom_el "form" [<"class", "fs-editor">; <"method", "POST">; <"action", action_url>] [
+    dom_el "textarea" [<"name", name>; <"class", "fs-code">; <"rows", "14">] [dom_txt source];
+    dom_el "div" [<"class", "fs-editor-bar">] [
+      dom_el "button" [<"type", "submit">; <"class", "fs-btn is-primary">] [dom_txt "Commit revision"]
+    ]
+  ]

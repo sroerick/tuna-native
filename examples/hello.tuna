@@ -1,0 +1,8 @@
+import "core/std" [bytes_trim]
+
+export def main name = "hello, " ++ bytes_trim name
+
+spec main "Greet a named caller."
+  status implemented
+  caps []
+  accept "trim" = main " Tuna " == "hello, Tuna"

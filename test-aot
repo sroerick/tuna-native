@@ -1,0 +1,111 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+cat > "$tmp/aot_smoke.tuna" <<'EOF'
+import "core/std" [
+  int_to_bytes, list_len, list_rev, kv_set,
+  bytes_len, bytes_at, bytes_slice, bytes_join, list_take
+]
+
+def base_offset = 100
+
+export def sum_to n =
+  let rec go i acc =
+    if i <= 0 then acc else go (i - 1) (acc + i)
+  in
+  go n base_offset
+
+export def fnv1a s =
+  let rec go i n h =
+    if i >= n then h
+    else go (i + 1) n ((prim("int.bxor", h, bytes_at s i)) * 16777619)
+  in
+  go 0 (bytes_len s) 2166136261
+
+export def step_rec st n =
+  let rec go s k =
+    if k <= 0 then s
+    else
+      let op = (s.pc * 7 + s.a) % 8 in
+      let delta =
+        match op with
+        | 0 -> 1
+        | 1 -> 3
+        | 2 -> 5
+        | 3 -> 7
+        | 4 -> 2
+        | 5 -> 4
+        | 6 -> 6
+        | 7 -> 8
+        | _ -> 0
+      in
+      let s1 = kv_set "a" (s.a + delta) s in
+      go (kv_set "pc" (s.pc + 1) s1) (k - 1)
+  in
+  go st n
+
+export def lex_join s =
+  let n = bytes_len s in
+  let rec go i acc =
+    if i >= n then bytes_join "-" (list_take 3 (list_rev acc))
+    else go (i + 2) (bytes_slice s i 1 :: acc)
+  in
+  go 0 []
+
+export def poly3 a b c = a * 100 + b * 10 + c
+export def raw_div a b = a / b
+
+def is_fork t =
+  match t with
+  | <_, _> -> true
+  | _ -> false
+
+export def main mode =
+  cond
+  | mode == "intensional" ->
+      let h1 = prim("tree.hash", sum_to) in
+      let h2 = prim("tree.hash", step_rec) in
+      let h3 = prim("tree.hash", lex_join) in
+      let sz = prim("tree.size", step_rec) in
+      let fk = if is_fork sum_to && is_fork step_rec then "1" else "0" in
+      let st =
+        match prim("tree.step", <50000, <sum_to, 10>>) with
+        | <_, 155> -> "1"
+        | _ -> "0"
+      in
+      h1 ++ "|" ++ h2 ++ "|" ++ h3 ++ "|sz=" ++ int_to_bytes sz ++ "|fk=" ++ fk ++ "|step=" ++ st
+  | mode == "compute" ->
+      let f = poly3 7 in
+      let g = f 8 in
+      let r1 = step_rec { a = 1; pc = 0; tag = "cpu" } 50 in
+      int_to_bytes (sum_to 50000) ++ ":"
+      ++ int_to_bytes (fnv1a "hello world") ++ ":"
+      ++ int_to_bytes r1.a ++ ":" ++ int_to_bytes r1.pc ++ ":"
+      ++ lex_join "abcdef" ++ ":"
+      ++ int_to_bytes (g 9)
+  | mode == "div0" ->
+      int_to_bytes (raw_div 10 0)
+  | _ -> "ok"
+EOF
+
+bin/tuna build "$tmp/aot_smoke.tuna" "$tmp/smoke_interp" >/dev/null
+bin/tuna build --aot "$tmp/aot_smoke.tuna" "$tmp/smoke_aot" >/dev/null
+
+# 1. Compute parity (let rec, FNV-1a, records + kv_set + BST match, bytes_join + list_take, curried arity-3)
+out_i=$("$tmp/smoke_interp" compute)
+out_a=$("$tmp/smoke_aot" compute)
+[[ $out_i == "$out_a" ]]
+[[ $out_a == 1250025100:*:a-c-e:789 ]]
+
+# 2. 100% intensionality parity (tree.hash, tree.size, triage, tree.step)
+[[ $("$tmp/smoke_interp" intensional) == $("$tmp/smoke_aot" intensional) ]]
+
+# 3. Transparent -2 fallback on division-by-zero (identical trap, never SIGFPE)
+err_i=$("$tmp/smoke_interp" div0 2>&1 || true)
+err_a=$("$tmp/smoke_aot" div0 2>&1 || true)
+[[ $err_i == "$err_a" && $err_a == *"division by zero"* ]]
+
+echo 'Native AOT ext_jet tests passed'

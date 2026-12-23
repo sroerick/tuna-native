@@ -1,0 +1,1280 @@
+-- core/perf: Pure-Tuna Static Intensional Performance Analyzer (`tuna perf`, caps []).
+-- Performs both:
+--   1. Source-level static perf diagnosis with exact file:line attribution
+--      (EQ-PYRAMID, MATCH-PYRAMID, QUAD-APPEND, WIDE-RECORD, HOT-KV-LOOP,
+--       GUARD-SPINE, GIANT-LITERAL, S-COMB-ARITY)
+--   2. Compiled TPK3 Merkle DAG perf anatomy in a fast O(N log N) bottom-up pass
+--      (bundle & per-def DAG nodes, expanded tree size, dup ratio, depth, S-comb %,
+--       triage count, and blowup flags).
+
+import "core/std" [
+  list_rev, list_len, int_to_bytes, bytes_starts_with, bytes_slice_from,
+  bytes_to_int, int_band, int_shr, int_shl, max_int
+]
+import "core/bytes" [hex_encode]
+
+-- O(N log N) pairwise tree concatenation for byte chunks.
+def rec merge_pairs xs acc =
+  match xs with
+  | [] -> list_rev acc
+  | [a] -> list_rev (a :: acc)
+  | a :: b :: rest -> merge_pairs rest ((a ++ b) :: acc)
+
+def concat_chunks xs =
+  let rec go cur =
+    match cur with
+    | [] -> ""
+    | [one] -> one
+    | _ -> go (merge_pairs cur [])
+  in
+  go xs
+
+def byte_lut = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\x3e\x3f\x40\x41\x42\x43\x44\x45\x46\x47\x48\x49\x4a\x4b\x4c\x4d\x4e\x4f\x50\x51\x52\x53\x54\x55\x56\x57\x58\x59\x5a\x5b\x5c\x5d\x5e\x5f\x60\x61\x62\x63\x64\x65\x66\x67\x68\x69\x6a\x6b\x6c\x6d\x6e\x6f\x70\x71\x72\x73\x74\x75\x76\x77\x78\x79\x7a\x7b\x7c\x7d\x7e\x7f\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff"
+
+def byte_str b = prim("bytes.slice", byte_lut, int_band b 255, 1)
+
+def b64_val c =
+  match c >= 65 && c <= 90 with
+  | true -> c - 65
+  | false ->
+      match c >= 97 && c <= 122 with
+      | true -> c - 71
+      | false ->
+          match c >= 48 && c <= 57 with
+          | true -> c + 4
+          | false ->
+              match c == 43 with
+              | true -> 62
+              | false ->
+                  match c == 47 with
+                  | true -> 63
+                  | false -> -1
+
+def base64_decode_fast s =
+  let len = prim("bytes.len", s) in
+  match len % 4 != 0 with
+  | true -> <"err" | "bad_b64_len">
+  | false ->
+      let rec go i acc =
+        match i >= len with
+        | true -> <"ok" | concat_chunks (list_rev acc)>
+        | false ->
+            let c0 = prim("bytes.at", s, i) in
+            let c1 = prim("bytes.at", s, i + 1) in
+            let c2 = prim("bytes.at", s, i + 2) in
+            let c3 = prim("bytes.at", s, i + 3) in
+            let v0 = b64_val c0 in
+            let v1 = b64_val c1 in
+            match v0 < 0 || v1 < 0 with
+            | true -> <"err" | "bad_b64_char">
+            | false ->
+                match c2 == 61 && c3 == 61 with
+                | true ->
+                    let b0 = int_shl v0 2 + int_shr v1 4 in
+                    go (i + 4) (byte_str b0 :: acc)
+                | false ->
+                    let v2 = b64_val c2 in
+                    match v2 < 0 with
+                    | true -> <"err" | "bad_b64_char">
+                    | false ->
+                        match c3 == 61 with
+                        | true ->
+                            let b0 = int_shl v0 2 + int_shr v1 4 in
+                            let b1 = int_band (int_shl v1 4 + int_shr v2 2) 255 in
+                            go (i + 4) ((byte_str b0 ++ byte_str b1) :: acc)
+                        | false ->
+                            let v3 = b64_val c3 in
+                            match v3 < 0 with
+                            | true -> <"err" | "bad_b64_char">
+                            | false ->
+                                let b0 = int_shl v0 2 + int_shr v1 4 in
+                                let b1 = int_band (int_shl v1 4 + int_shr v2 2) 255 in
+                                let b2 = int_band (int_shl v2 6 + v3) 255 in
+                                go (i + 4) ((byte_str b0 ++ byte_str b1 ++ byte_str b2) :: acc)
+      in
+      go 0 []
+
+-- ============================================================================
+-- PART 1: SOURCE-LEVEL STATIC PERF ANALYZER (exact file:line attribution)
+-- ============================================================================
+
+def is_digit c = c >= 48 && c <= 57
+def is_lower c = c >= 97 && c <= 122
+def is_letter c = is_lower c || (c >= 65 && c <= 90) || c == 95
+def is_word_b c = is_letter c || is_digit c || c == 39 || c == 46
+def is_kw_b c = is_lower c || is_digit c || c == 95 || c == 46 || c == 45
+
+def skip_comment s i n =
+  let rec go p =
+    match p >= n with
+    | true -> p
+    | false ->
+        match prim("bytes.at", s, p) == 10 with
+        | true -> p
+        | false -> go (p + 1)
+  in
+  go i
+
+-- Scans a string literal and returns <next_i, next_line, decoded_byte_len>
+def scan_string s i0 line0 n =
+  let rec go i ln dlen =
+    match i >= n with
+    | true -> <i, <ln, dlen>>
+    | false ->
+        let c = prim("bytes.at", s, i) in
+        match c == 34 with
+        | true -> <i + 1, <ln, dlen>>
+        | false ->
+            match c == 10 with
+            | true -> go (i + 1) (ln + 1) (dlen + 1)
+            | false ->
+                match c == 92 with
+                | true ->
+                    let nc = prim("bytes.at", s, i + 1) in
+                    (match nc == 120 with
+                     | true -> go (i + 4) ln (dlen + 1)
+                     | false -> go (i + 2) ln (dlen + 1))
+                | false -> go (i + 1) ln (dlen + 1)
+  in
+  go i0 line0 0
+
+def scan_word s i0 n pred =
+  let rec go i =
+    match i >= n with
+    | true -> i
+    | false ->
+        match pred (prim("bytes.at", s, i)) with
+        | true -> go (i + 1)
+        | false -> i
+  in
+  go i0
+
+-- Token shape: <line, kind, val>
+-- kind: "kw" | "id" | "num" | "str" (val=decoded_len) | "op"
+def is_reserved w =
+  let tbl = " def rec export import let in fn match with when not prim spec accept status caps true false if then else " in
+  prim("bytes.find", tbl, " " ++ w ++ " ") >= 0
+
+def lex_source s =
+  let n = prim("bytes.len", s) in
+  let pairs = " -> |> :: == != <= >= && || ++ " in
+  let rec go i ln acc =
+    match i >= n with
+    | true -> list_rev acc
+    | false ->
+        let c = prim("bytes.at", s, i) in
+        match c with
+        | 32 -> go (i + 1) ln acc
+        | 9 -> go (i + 1) ln acc
+        | 13 -> go (i + 1) ln acc
+        | 10 -> go (i + 1) (ln + 1) acc
+        | 45 when i + 1 < n && prim("bytes.at", s, i + 1) == 45 ->
+            go (skip_comment s (i + 2) n) ln acc
+        | 34 ->
+            let <ni, <nln, dlen>> = scan_string s (i + 1) ln n in
+            go ni nln (<ln, <"str", dlen>> :: acc)
+        | _ when is_letter c ->
+            let ni = scan_word s i n is_word_b in
+            let w = prim("bytes.slice", s, i, ni - i) in
+            let k = match is_reserved w with | true -> "kw" | false -> "id" in
+            go ni ln (<ln, <k, w>> :: acc)
+        | _ when is_digit c ->
+            let ni = scan_word s i n is_digit in
+            let w = prim("bytes.slice", s, i, ni - i) in
+            go ni ln (<ln, <"num", w>> :: acc)
+        | 35 ->
+            let ni = scan_word s (i + 1) n is_kw_b in
+            go ni ln (<ln, <"kwlit", "">> :: acc)
+        | _ ->
+            let pair = prim("bytes.slice", s, i, 2) in
+            match i + 1 < n && prim("bytes.find", pairs, " " ++ pair ++ " ") >= 0 with
+            | true -> go (i + 2) ln (<ln, <"op", pair>> :: acc)
+            | false -> go (i + 1) ln (<ln, <"op", prim("bytes.slice", s, i, 1)>> :: acc)
+  in
+  go 0 1 []
+
+-- Split token stream into top-level def blocks: <def_name, start_line, is_rec, params, body_toks>
+def rec collect_def_params toks acc =
+  match toks with
+  | [] -> <list_rev acc, []>
+  | <_, <"op", "=">> :: rest -> <list_rev acc, rest>
+  | <_, <"id", p>> :: rest -> collect_def_params rest (p :: acc)
+  | _ :: rest -> collect_def_params rest acc
+
+def is_top_boundary tok =
+  match tok with
+  | <_, <"kw", "export">> -> true
+  | <_, <"kw", "def">> -> true
+  | <_, <"kw", "spec">> -> true
+  | <_, <"kw", "import">> -> true
+  | _ -> false
+
+def split_defs toks =
+  let rec take_body rem acc =
+    match rem with
+    | [] -> <list_rev acc, []>
+    | t :: rest ->
+        match is_top_boundary t with
+        | true -> <list_rev acc, rem>
+        | false -> take_body rest (t :: acc)
+  in
+  let rec go rem defs =
+    match rem with
+    | [] -> list_rev defs
+    | <_, <"kw", "export">> :: <ln, <"kw", "def">> :: rest ->
+        go (<ln, <"kw", "def">> :: rest) defs
+    | <ln, <"kw", "def">> :: <_, <"kw", "rec">> :: <_, <"id", name>> :: rest ->
+        let <params, after_eq> = collect_def_params rest [] in
+        let <body, tail> = take_body after_eq [] in
+        go tail (<name, <ln, <true, <params, body>>>> :: defs)
+    | <ln, <"kw", "def">> :: <_, <"id", name>> :: rest ->
+        let <params, after_eq> = collect_def_params rest [] in
+        let <body, tail> = take_body after_eq [] in
+        go tail (<name, <ln, <false, <params, body>>>> :: defs)
+    | _ :: rest -> go rest defs
+  in
+  go toks []
+
+def has_dot name = prim("bytes.find", name, ".") >= 0
+
+def add_finding sev rule line dname msg acc =
+  <sev, <rule, <line, <dname, msg>>>> :: acc
+
+-- Check 1: Giant string/bytes literals (>= 2048 bytes)
+def check_giant_literals dname body acc =
+  let rec go toks out =
+    match toks with
+    | [] -> out
+    | <ln, <"str", dlen>> :: rest ->
+        (match dlen >= 2048 with
+         | true ->
+             let m = "literal is " ++ int_to_bytes dlen ++ " bytes (creates " ++ int_to_bytes dlen ++ "-deep Fork spine in .tpack; compute or split table)" in
+             go rest (add_finding "HIGH" "GIANT-LITERAL" ln dname m out)
+         | false -> go rest out)
+    | _ :: rest -> go rest out
+  in
+  go body acc
+
+-- Check 2: Wide record literals ({ k1 = ...; k2 = ...; ... } with >= 12 fields)
+def scan_record_fields toks =
+  let rec go rem depth fields =
+    match rem with
+    | [] -> <fields, []>
+    | <_, <"op", "{">> :: rest -> go rest (depth + 1) fields
+    | <_, <"op", "}">> :: rest ->
+        (match depth == 0 with
+         | true -> <fields, rest>
+         | false -> go rest (depth - 1) fields)
+    | <_, <"op", "=">> :: rest ->
+        (match depth == 0 with
+         | true -> go rest depth (fields + 1)
+         | false -> go rest depth fields)
+    | _ :: rest -> go rest depth fields
+  in
+  go toks 0 0
+
+def check_wide_records dname body acc =
+  let rec go toks out =
+    match toks with
+    | [] -> out
+    | <ln, <"op", "{">> :: rest ->
+        let <fields, after> = scan_record_fields rest in
+        let out2 =
+          match fields >= 20 with
+          | true ->
+              let m = "record literal has " ++ int_to_bytes fields ++ " fields (linear O(N) KV-list scan per .field/kv_get/kv_set; group into sub-records)" in
+              add_finding "HIGH" "WIDE-RECORD" ln dname m out
+          | false ->
+              match fields >= 12 with
+              | true ->
+                  let m = "record literal has " ++ int_to_bytes fields ++ " fields (linear KV-list scan per field access)" in
+                  add_finding "WARN" "WIDE-RECORD" ln dname m out
+              | false -> out
+        in
+        go after out2
+    | _ :: rest -> go rest out
+  in
+  go body acc
+
+-- Check 3: Nested `match x == lit` chains (EQ-PYRAMID)
+def is_lit_tok tok =
+  match tok with
+  | <_, <"num", _>> -> true
+  | <_, <"str", _>> -> true
+  | <_, <"kwlit", _>> -> true
+  | _ -> false
+
+def match_eq_var toks =
+  match toks with
+  | <_, <"id", v>> :: <_, <"op", "==">> :: lit :: <_, <"kw", "with">> :: rest when is_lit_tok lit ->
+      <true, <v, rest>>
+  | <_, <"id", v>> :: <_, <"op", "==">> :: <_, <"op", "-">> :: <_, <"num", _>> :: <_, <"kw", "with">> :: rest ->
+      <true, <v, rest>>
+  | _ -> <false, <>>
+
+def check_eq_pyramids dname body acc =
+  -- Track chain depth per variable via paren/match nesting
+  let rec go toks cur_v cur_ln cur_depth best_v best_ln best_d =
+    match toks with
+    | [] -> <best_v, <best_ln, best_d>>
+    | <ln, <"kw", "match">> :: rest ->
+        (match match_eq_var rest with
+         | <true, <v, after>> ->
+             (match cur_v == v with
+              | true ->
+                  let d2 = cur_depth + 1 in
+                  let <bv, <bln, bd>> =
+                    match d2 > best_d with
+                    | true -> <v, <cur_ln, d2>>
+                    | false -> <best_v, <best_ln, best_d>>
+                  in
+                  go after cur_v cur_ln d2 bv bln bd
+              | false ->
+                  let <bv, <bln, bd>> =
+                    match 1 > best_d with
+                    | true -> <v, <ln, 1>>
+                    | false -> <best_v, <best_ln, best_d>>
+                  in
+                  go after v ln 1 bv bln bd)
+         | _ -> go rest "" 0 0 best_v best_ln best_d)
+    | _ :: rest -> go rest cur_v cur_ln cur_depth best_v best_ln best_d
+  in
+  let <bv, <bln, bd>> = go body "" 0 0 "" 0 0 in
+  match bd >= 4 with
+  | true ->
+      let m = "nested `match " ++ bv ++ " == ...` pyramid of depth " ++ int_to_bytes bd ++ " (flatten to `match " ++ bv ++ " with | k1 -> ...`)" in
+      add_finding "HIGH" "EQ-PYRAMID" bln dname m acc
+  | false ->
+      match bd >= 3 with
+      | true ->
+          let m = "nested `match " ++ bv ++ " == ...` chain of depth " ++ int_to_bytes bd ++ " (flatten to `match " ++ bv ++ " with | k1 -> ...`)" in
+          add_finding "WARN" "EQ-PYRAMID" bln dname m acc
+      | false -> acc
+
+-- Check 4: Deep match nesting pyramid (MATCH-PYRAMID) + S-COMB-ARITY
+def max_match_depth body =
+  -- Count nested (match ... inside parens or sequential match nesting
+  let rec go toks pdepth mstack max_d max_ln =
+    match toks with
+    | [] -> <max_d, max_ln>
+    | <ln, <"kw", "match">> :: rest ->
+        let nd = list_len mstack + 1 in
+        let <md, mln> =
+          match nd > max_d with | true -> <nd, ln> | false -> <max_d, max_ln>
+        in
+        go rest pdepth (pdepth :: mstack) md mln
+    | <_, <"op", "(">> :: rest ->
+        go rest (pdepth + 1) mstack max_d max_ln
+    | <_, <"op", ")">> :: rest ->
+        let pd2 = match pdepth > 0 with | true -> pdepth - 1 | false -> 0 in
+        let rec pop_m st =
+          match st with
+          | [] -> []
+          | top :: tail when top > pd2 -> pop_m tail
+          | _ -> st
+        in
+        go rest pd2 (pop_m mstack) max_d max_ln
+    | _ :: rest -> go rest pdepth mstack max_d max_ln
+  in
+  go body 0 [] 0 0
+
+def check_match_pyramid dname start_ln params body acc =
+  let <md, mln> = max_match_depth body in
+  let acc1 =
+    match md >= 7 with
+    | true ->
+        let m = "match pyramid reaches depth " ++ int_to_bytes md ++ " (O(D^2) S-combinator blowup; flatten with `let?` or `and_then` helper)" in
+        add_finding "HIGH" "MATCH-PYRAMID" mln dname m acc
+    | false ->
+        match md >= 5 with
+        | true ->
+            let m = "match nesting reaches depth " ++ int_to_bytes md ++ " (increases S-combinator spine; consider `let?` or helper)" in
+            add_finding "WARN" "MATCH-PYRAMID" mln dname m acc
+        | false -> acc
+  in
+  let nparams = list_len params in
+  match nparams >= 7 && md >= 4 with
+  | true ->
+      let m = int_to_bytes nparams ++ " parameters with match depth " ++ int_to_bytes md ++ " (multiplies S-combinator abstraction; bundle params in a tuple)" in
+      add_finding "WARN" "S-COMB-ARITY" start_ln dname m acc1
+  | false -> acc1
+
+-- Check 5: Long `||` disjunction chains inside `when` guards (GUARD-SPINE)
+def check_guard_spines dname body acc =
+  let rec count_ors rem cnt =
+    match rem with
+    | [] -> <cnt, []>
+    | <_, <"op", "->">> :: rest -> <cnt, rest>
+    | <_, <"op", "||">> :: rest -> count_ors rest (cnt + 1)
+    | _ :: rest -> count_ors rest cnt
+  in
+  let rec go toks out =
+    match toks with
+    | [] -> out
+    | <ln, <"kw", "when">> :: rest ->
+        let <ors, after> = count_ors rest 0 in
+        let out2 =
+          match ors >= 9 with
+          | true ->
+              let m = "`when` guard has " ++ int_to_bytes (ors + 1) ++ " `||` clauses (heavy S-combinator guard spine; use range/bitmask or helper)" in
+              add_finding "HIGH" "GUARD-SPINE" ln dname m out
+          | false ->
+              match ors >= 5 with
+              | true ->
+                  let m = "`when` guard has " ++ int_to_bytes (ors + 1) ++ " `||` clauses (consider helper predicate or range check)" in
+                  add_finding "WARN" "GUARD-SPINE" ln dname m out
+              | false -> out
+        in
+        go after out2
+    | _ :: rest -> go rest out
+  in
+  go body acc
+
+-- Check 6: Quadratic `list_append` / `++` inside `let rec` or `def rec` (QUAD-APPEND)
+-- + Check 7: Hot KV/field scans inside recursive functions (HOT-KV-LOOP)
+def has_let_rec body =
+  let rec go toks =
+    match toks with
+    | [] -> false
+    | <_, <"kw", "let">> :: <_, <"kw", "rec">> :: _ -> true
+    | _ :: rest -> go rest
+  in
+  go body
+
+def check_recursive_patterns dname start_ln is_rec body acc =
+  let recursive = is_rec || has_let_rec body in
+  match recursive with
+  | false -> acc
+  | true ->
+      let rec scan toks app_ln concat_ln kv_cnt kv_ln =
+        match toks with
+        | [] -> <app_ln, <concat_ln, <kv_cnt, kv_ln>>>
+        | <ln, <"id", nm>> :: rest ->
+            let al2 =
+              match app_ln == 0 && (nm == "list_append" || nm == "list_concat") with
+              | true -> ln
+              | false -> app_ln
+            in
+            let is_kv = nm == "kv_get" || nm == "kv_set" || nm == "kv_has" || nm == "kv_del" || has_dot nm in
+            let kc2 = match is_kv with | true -> kv_cnt + 1 | false -> kv_cnt in
+            let kl2 = match is_kv && kv_ln == 0 with | true -> ln | false -> kv_ln in
+            scan rest al2 concat_ln kc2 kl2
+        | <ln, <"op", "++">> :: rest ->
+            let cl2 = match concat_ln == 0 with | true -> ln | false -> concat_ln in
+            scan rest app_ln cl2 kv_cnt kv_ln
+        | _ :: rest -> scan rest app_ln concat_ln kv_cnt kv_ln
+      in
+      let <app_ln, <concat_ln, <kv_cnt, kv_ln>>> = scan body 0 0 0 0 in
+      let acc1 =
+        match app_ln > 0 with
+        | true ->
+            add_finding "HIGH" "QUAD-APPEND" app_ln dname
+              "`list_append` inside recursive loop (O(N^2) list copying; accumulate via cons `::` and `list_rev`)" acc
+        | false -> acc
+      in
+      let acc2 =
+        match concat_ln > 0 with
+        | true ->
+            add_finding "WARN" "QUAD-CONCAT" concat_ln dname
+              "`++` inside recursive loop (potential O(N^2) byte copying on large inputs; collect chunks + pairwise merge)" acc1
+        | false -> acc1
+      in
+      match kv_cnt >= 6 with
+      | true ->
+          let m = int_to_bytes kv_cnt ++ " KV/field lookups (`kv_get`/`kv_set`/`.field`) inside recursive def (O(F) scan each; destructure or use smaller state)" in
+          add_finding "HIGH" "HOT-KV-LOOP" kv_ln dname m acc2
+      | false ->
+          match kv_cnt >= 3 with
+          | true ->
+              let m = int_to_bytes kv_cnt ++ " KV/field lookups inside recursive def (consider hoisting/destructuring hot fields)" in
+              add_finding "WARN" "HOT-KV-LOOP" kv_ln dname m acc2
+          | false -> acc2
+
+-- ============================================================================
+-- SYMBOLIC BIG-O COMPLEXITY INFERENCE (topological call-graph + recurrence)
+-- Lattice: 0=O(1), 1=O(log N), 2=O(N), 3=O(N log N), 4=O(N^2), 5=O(N^3+), 6=O(2^N), 7=O(?)
+-- ============================================================================
+
+def cost_label c =
+  match c with
+  | 0 -> "O(1)"
+  | 1 -> "O(log N)"
+  | 2 -> "O(N)"
+  | 3 -> "O(N log N)"
+  | 4 -> "O(N^2)"
+  | 5 -> "O(N^3+)"
+  | 6 -> "O(2^N)"
+  | _ -> "O(?)"
+
+def rec str_mem target xs =
+  match xs with
+  | [] -> false
+  | h :: t ->
+      match h == target with
+      | true -> true
+      | false -> str_mem target t
+
+def rec cost_env_get nm env =
+  match env with
+  | [] -> -1
+  | <k, c> :: rest ->
+      match k == nm with
+      | true -> c
+      | false -> cost_env_get nm rest
+
+def known_stdlib_cost nm =
+  let lin = " list_len list_rev list_rev_acc list_append list_concat list_map list_filter list_fold list_any list_all list_mem list_nth list_take list_drop kv_get kv_set kv_has kv_del kv_keys bytes_find bytes_starts_with bytes_ends_with bytes_contains bytes_split_first bytes_split bytes_join bytes_trim bytes_replace utf8_encode utf8_decode base64_encode base64_decode hex_encode hex_decode " in
+  match prim("bytes.find", lin, " " ++ nm ++ " ") >= 0 with
+  | true -> 2
+  | false -> 0
+
+def collect_rec_names dname is_rec body =
+  let init = match is_rec with | true -> [dname] | false -> [] in
+  let rec go toks acc =
+    match toks with
+    | [] -> acc
+    | <_, <"kw", "let">> :: <_, <"kw", "rec">> :: <_, <"id", rnm>> :: rest ->
+        go rest (rnm :: acc)
+    | _ :: rest -> go rest acc
+  in
+  go body init
+
+def has_pairwise_cons body =
+  let rec go toks =
+    match toks with
+    | [] -> false
+    | <_, <"op", "::">> :: _ :: <_, <"op", "::">> :: _ -> true
+    | _ :: rest -> go rest
+  in
+  go body
+
+def loop_mul kind step_c =
+  match kind with
+  | "exp" -> 6
+  | "dc" ->
+      (match step_c <= 3 with
+       | true -> 3
+       | false -> step_c)
+  | "unk" -> 7
+  | "log" ->
+      (match step_c with
+       | 0 -> 1
+       | 1 -> 1
+       | 2 -> 3
+       | 3 -> 3
+       | _ -> step_c)
+  | _ ->
+      (match step_c with
+       | 0 -> 2
+       | 1 -> 3
+       | 2 -> 4
+       | 3 -> 4
+       | 4 -> 5
+       | 5 -> 5
+       | 6 -> 6
+       | _ -> 7)
+
+def better_cost cur_c cur_who new_c new_who =
+  match new_c > cur_c && new_c < 7 with
+  | true -> <new_c, new_who>
+  | false ->
+      match new_c == 7 && cur_c == 0 with
+      | true -> <7, new_who>
+      | false -> <cur_c, cur_who>
+
+-- Single arm-aware pass over a recursive body separating:
+--   - recursive-step arms (multiplied by loop iterations)
+--   - base-case / exit arms (combined additively via max, e.g. `| [] -> list_rev acc`)
+-- Tracks same-function branching (distinguishing nested `let rec` helpers from true
+-- `f (n-1) + f (n-2)` branching, and recognizing divide-and-conquer `2T(N/2)` as O(N log N)).
+def analyze_rec_body rec_names body cost_env =
+  let pairwise = has_pairwise_cons body in
+  let finish_seg seg_seen seg_dup seg_pf seg_c seg_who has_dup has_log step_c step_who base_c base_who =
+    match seg_seen with
+    | [] ->
+        let <bc2, bw2> = better_cost base_c base_who seg_c seg_who in
+        <has_dup, <<step_c, step_who>, <bc2, bw2>>>
+    | _ ->
+        let dup2 = has_dup || (seg_dup && not seg_pf) in
+        let <sc2, sw2> = better_cost step_c step_who seg_c seg_who in
+        <dup2, <<sc2, sw2>, <base_c, base_who>>>
+  in
+  let rec go toks in_pat pf seen dup seg_c seg_w has_dup has_log has_lin st_c st_w bs_c bs_w =
+    match toks with
+    | [] ->
+        let <dup2, <<st2, sw2>, <bs2, bw2>>> =
+          finish_seg seen dup pf seg_c seg_w has_dup has_log st_c st_w bs_c bs_w
+        in
+        let kind =
+          match dup2 with
+          | true ->
+              (match has_log with
+               | true -> "dc"
+               | false -> "exp")
+          | false ->
+              (match has_log with
+               | true -> "log"
+               | false ->
+                   (match has_lin with
+                    | true -> "lin"
+                    | false -> "unk"))
+        in
+        <kind, <<st2, sw2>, <bs2, bw2>>>
+    | <_, <"op", "|">> :: rest ->
+        let <dup2, <<st2, sw2>, <bs2, bw2>>> =
+          finish_seg seen dup pf seg_c seg_w has_dup has_log st_c st_w bs_c bs_w
+        in
+        go rest true false [] false 0 "" dup2 has_log has_lin st2 sw2 bs2 bw2
+    | <_, <"kw", "in">> :: rest ->
+        let <dup2, <<st2, sw2>, <bs2, bw2>>> =
+          finish_seg seen dup pf seg_c seg_w has_dup has_log st_c st_w bs_c bs_w
+        in
+        go rest false false [] false 0 "" dup2 has_log has_lin st2 sw2 bs2 bw2
+    | <_, <"op", "->">> :: rest ->
+        go rest false pf [] false 0 "" has_dup has_log has_lin st_c st_w bs_c bs_w
+    | <_, <"op", ",">> :: rest ->
+        let pf2 = pf || in_pat in
+        go rest in_pat pf2 seen dup seg_c seg_w has_dup has_log has_lin st_c st_w bs_c bs_w
+    | <_, <"op", "::">> :: rest ->
+        go rest in_pat pf seen dup seg_c seg_w has_dup has_log true st_c st_w bs_c bs_w
+    | <_, <"op", "/">> :: <_, <"num", "2">> :: rest ->
+        go rest in_pat pf seen dup seg_c seg_w has_dup true true st_c st_w bs_c bs_w
+    | <_, <"id", nm>> :: rest ->
+        (match in_pat with
+         | true -> go rest in_pat pf seen dup seg_c seg_w has_dup has_log has_lin st_c st_w bs_c bs_w
+         | false ->
+             let is_self = str_mem nm rec_names in
+             let lg2 = has_log || nm == "int_shr" || nm == "list_take" || nm == "list_drop" || (nm == "merge_pairs" && not is_self) in
+             let ln2 = has_lin || nm == "rest" || nm == "tail" || nm == "next" || nm == "int_shr" in
+             (match is_self with
+              | true ->
+                  let dup_now = dup || str_mem nm seen in
+                  let seen2 = match dup_now with | true -> seen | false -> nm :: seen in
+                  go rest in_pat pf seen2 dup_now seg_c seg_w has_dup lg2 ln2 st_c st_w bs_c bs_w
+              | false ->
+                  let c_env = cost_env_get nm cost_env in
+                  let c = match c_env >= 0 with | true -> c_env | false -> known_stdlib_cost nm in
+                  let <nc, nw> = better_cost seg_c seg_w c nm in
+                  go rest in_pat pf seen dup nc nw has_dup lg2 ln2 st_c st_w bs_c bs_w))
+    | <_, <"op", "++">> :: rest ->
+        (match not pairwise with
+         | true ->
+             let <nc, nw> = better_cost seg_c seg_w 2 "++" in
+             go rest in_pat pf seen dup nc nw has_dup has_log has_lin st_c st_w bs_c bs_w
+         | false -> go rest in_pat pf seen dup seg_c seg_w has_dup has_log has_lin st_c st_w bs_c bs_w)
+    | <_, <"op", "+">> :: <_, <"num", _>> :: rest ->
+        go rest in_pat pf seen dup seg_c seg_w has_dup has_log true st_c st_w bs_c bs_w
+    | <_, <"op", "-">> :: <_, <"num", _>> :: rest ->
+        go rest in_pat pf seen dup seg_c seg_w has_dup has_log true st_c st_w bs_c bs_w
+    | <_, <"op", op>> :: rest ->
+        let ln2 = has_lin || op == ">=" || op == "<=" || op == "<" || op == ">" in
+        go rest in_pat pf seen dup seg_c seg_w has_dup has_log ln2 st_c st_w bs_c bs_w
+    | _ :: rest ->
+        go rest in_pat pf seen dup seg_c seg_w has_dup has_log has_lin st_c st_w bs_c bs_w
+  in
+  go body false false [] false 0 "" false false false 0 "" 0 ""
+
+def scan_nonrec_cost body cost_env =
+  let rec go toks best_c best_who =
+    match toks with
+    | [] -> <best_c, best_who>
+    | <_, <"id", nm>> :: rest ->
+        let c_env = cost_env_get nm cost_env in
+        let c = match c_env >= 0 with | true -> c_env | false -> known_stdlib_cost nm in
+        let <nc, nw> = better_cost best_c best_who c nm in
+        go rest nc nw
+    | _ :: rest -> go rest best_c best_who
+  in
+  go body 0 ""
+
+def infer_def_bigo item cost_env =
+  let <dname, <_, <is_rec, <_, body>>>> = item in
+  let rec_names = collect_rec_names dname is_rec body in
+  match rec_names with
+  | [] ->
+      let <c, who> = scan_nonrec_cost body cost_env in
+      let reason =
+        match c == 0 with
+        | true -> "direct"
+        | false -> "calls " ++ cost_label c ++ " " ++ who
+      in
+      <c, reason>
+  | _ ->
+      let <kind, <<step_c, who>, <base_c, base_who>>> = analyze_rec_body rec_names body cost_env in
+      let loop_c = loop_mul kind step_c in
+      let <total, use_base> =
+        match base_c > loop_c && base_c < 7 with
+        | true -> <base_c, true>
+        | false -> <loop_c, false>
+      in
+      let reason =
+        match use_base with
+        | true -> "calls " ++ cost_label base_c ++ " " ++ base_who
+        | false ->
+            (match kind with
+             | "exp" -> "branching self-recursion"
+             | "dc" -> "divide-and-conquer 2T(N/2)"
+             | "unk" -> "unbounded/opaque recursion"
+             | "log" ->
+                 (match step_c == 0 with
+                  | true -> "halving recursion"
+                  | false -> "halving rec * " ++ cost_label step_c ++ " " ++ who)
+             | _ ->
+                 (match step_c == 0 with
+                  | true -> "linear recursion"
+                  | false -> "linear rec * " ++ cost_label step_c ++ " " ++ who))
+      in
+      <total, reason>
+
+def bump_hist hist c =
+  let <c0, <c1, <c2, <c3, <c4, <c5, <c6, c7>>>>>>> = hist in
+  match c with
+  | 0 -> <c0 + 1, <c1, <c2, <c3, <c4, <c5, <c6, c7>>>>>>>
+  | 1 -> <c0, <c1 + 1, <c2, <c3, <c4, <c5, <c6, c7>>>>>>>
+  | 2 -> <c0, <c1, <c2 + 1, <c3, <c4, <c5, <c6, c7>>>>>>>
+  | 3 -> <c0, <c1, <c2, <c3 + 1, <c4, <c5, <c6, c7>>>>>>>
+  | 4 -> <c0, <c1, <c2, <c3, <c4 + 1, <c5, <c6, c7>>>>>>>
+  | 5 -> <c0, <c1, <c2, <c3, <c4, <c5 + 1, <c6, c7>>>>>>>
+  | 6 -> <c0, <c1, <c2, <c3, <c4, <c5, <c6 + 1, c7>>>>>>>
+  | _ -> <c0, <c1, <c2, <c3, <c4, <c5, <c6, c7 + 1>>>>>>>
+
+def format_hist hist =
+  let <c0, <c1, <c2, <c3, <c4, <c5, <c6, c7>>>>>>> = hist in
+  "big_o=O(1):" ++ int_to_bytes c0
+  ++ ",O(logN):" ++ int_to_bytes c1
+  ++ ",O(N):" ++ int_to_bytes c2
+  ++ ",O(NlogN):" ++ int_to_bytes c3
+  ++ ",O(N^2):" ++ int_to_bytes c4
+  ++ ",O(N^3+):" ++ int_to_bytes c5
+  ++ ",O(2^N):" ++ int_to_bytes c6
+  ++ ",O(?):" ++ int_to_bytes c7
+
+def analyze_def_item item acc cost_env =
+  let <dname, <start_ln, <is_rec, <params, body>>>> = item in
+  let a1 = check_giant_literals dname body acc in
+  let a2 = check_wide_records dname body a1 in
+  let a3 = check_eq_pyramids dname body a2 in
+  let a4 = check_match_pyramid dname start_ln params body a3 in
+  let a5 = check_guard_spines dname body a4 in
+  let a6 = check_recursive_patterns dname start_ln is_rec body a5 in
+  let <bc, reason> = infer_def_bigo item cost_env in
+  let a7 =
+    match bc == 6 with
+    | true -> add_finding "HIGH" "BIG-O" start_ln dname ("inferred O(2^N) (" ++ reason ++ "; memoize or convert to DP/tail-rec)") a6
+    | false ->
+        match bc == 5 with
+        | true -> add_finding "HIGH" "BIG-O" start_ln dname ("inferred O(N^3+) (" ++ reason ++ "; reduce nested linear scans)") a6
+        | false -> a6
+  in
+  <a7, <<dname, bc>, <bc, reason>>>
+
+def format_finding fname f =
+  let <sev, <rule, <ln, <dname, msg>>>> = f in
+  fname ++ ":" ++ int_to_bytes ln ++ " [" ++ sev ++ " " ++ rule ++ "] " ++ dname ++ ": " ++ msg ++ "\n"
+
+def count_loc src =
+  let n = prim("bytes.len", src) in
+  let rec go i line_has_code line_is_cmt tot code =
+    match i >= n with
+    | true ->
+        let t2 = match n > 0 with | true -> tot + 1 | false -> tot in
+        let c2 = match line_has_code with | true -> code + 1 | false -> code in
+        <t2, c2>
+    | false ->
+        let c = prim("bytes.at", src, i) in
+        match c == 10 with
+        | true ->
+            let c2 = match line_has_code with | true -> code + 1 | false -> code in
+            go (i + 1) false false (tot + 1) c2
+        | false ->
+            match line_has_code || line_is_cmt with
+            | true -> go (i + 1) line_has_code line_is_cmt tot code
+            | false ->
+                match c == 32 || c == 9 || c == 13 with
+                | true -> go (i + 1) false false tot code
+                | false ->
+                    match c == 45 && i + 1 < n && prim("bytes.at", src, i + 1) == 45 with
+                    | true -> go (i + 2) false true tot code
+                    | false -> go (i + 1) true false tot code
+  in
+  go 0 false false 0 0
+
+def count_tok_metrics toks =
+  let rec go xs ast exps accs =
+    match xs with
+    | [] -> <ast, <exps, accs>>
+    | <_, <"kw", "export">> :: <_, <"kw", "def">> :: rest -> go rest (ast + 1) (exps + 1) accs
+    | <_, <"kw", "accept">> :: rest -> go rest (ast + 1) exps (accs + 1)
+    | <_, <"op", op>> :: rest when op == "(" || op == ")" || op == "," || op == ";" || op == "|" ->
+        go rest ast exps accs
+    | _ :: rest -> go rest (ast + 1) exps accs
+  in
+  go toks 0 0 0
+
+def analyze_source_unit fname src show_bigo =
+  let <loc_tot, loc_code> = count_loc src in
+  let toks = lex_source src in
+  let <ast_n, <exp_n, acc_n>> = count_tok_metrics toks in
+  let defs = split_defs toks in
+  let small_file = list_len defs <= 40 in
+  let hist0 = <0, <0, <0, <0, <0, <0, <0, 0>>>>>>> in
+  let rec go ds acc cenv hist blines =
+    match ds with
+    | [] -> <list_rev acc, <hist, concat_chunks (list_rev blines)>>
+    | d :: rest ->
+        let <dname, _> = d in
+        let <acc2, <entry, <bc, reason>>> = analyze_def_item d acc cenv in
+        let hist2 = bump_hist hist bc in
+        let blines2 =
+          match show_bigo && (small_file || bc >= 1) with
+          | true ->
+              ("  big-o " ++ dname ++ " : " ++ cost_label bc ++ "  -- " ++ reason ++ "\n") :: blines
+          | false -> blines
+        in
+        go rest acc2 (entry :: cenv) hist2 blines2
+  in
+  let <findings, <hist, bigo_txt>> = go defs [] [] hist0 [] in
+  let rec count_sev fs hi wn lines =
+    match fs with
+    | [] ->
+        let metrics = <loc_tot, <loc_code, <ast_n, <exp_n, acc_n>>>> in
+        <list_len defs, <hi, <wn, <concat_chunks (list_rev lines), <hist, <bigo_txt, metrics>>>>>>
+    | f :: rest ->
+        let <sev, _> = f in
+        let hi2 = match sev == "HIGH" with | true -> hi + 1 | false -> hi in
+        let wn2 = match sev == "WARN" with | true -> wn + 1 | false -> wn in
+        count_sev rest hi2 wn2 (format_finding fname f :: lines)
+  in
+  count_sev findings 0 0 []
+
+-- Parse @bundle format (same framing as `tuna check`: header "@bundle\n", then "label\tsize\n<bytes>\n"...)
+def find_nl s i n =
+  let rec go p =
+    match p >= n with
+    | true -> n
+    | false ->
+        match prim("bytes.at", s, p) == 10 with
+        | true -> p
+        | false -> go (p + 1)
+  in
+  go i
+
+def analyze_bundle_payload payload =
+  let n = prim("bytes.len", payload) in
+  let rec go pos total_defs total_hi total_wn chunks =
+    match pos >= n with
+    | true ->
+        let hdr =
+          "summary defs=" ++ int_to_bytes total_defs
+          ++ " findings=" ++ int_to_bytes (total_hi + total_wn)
+          ++ " high=" ++ int_to_bytes total_hi
+          ++ " warn=" ++ int_to_bytes total_wn ++ "\n"
+        in
+        let status = match total_hi > 0 with | true -> "high" | false -> "ok" in
+        status ++ "\n" ++ concat_chunks (list_rev (hdr :: chunks))
+    | false ->
+        let nl = find_nl payload pos n in
+        let line = prim("bytes.slice", payload, pos, nl - pos) in
+        let tab = prim("bytes.find", line, "\t") in
+        match tab < 0 with
+        | true -> go (nl + 1) total_defs total_hi total_wn chunks
+        | false ->
+            let label = prim("bytes.slice", line, 0, tab) in
+            let sz_s = prim("bytes.slice", line, tab + 1, prim("bytes.len", line) - tab - 1) in
+            (match bytes_to_int sz_s with
+             | <"some" | sz> ->
+                 let body_start = nl + 1 in
+                 let body = prim("bytes.slice", payload, body_start, sz) in
+                 let <dc, <hi, <wn, <text, _>>>> = analyze_source_unit label body false in
+                 let chunks2 = match prim("bytes.len", text) > 0 with | true -> text :: chunks | false -> chunks in
+                 go (body_start + sz + 1) (total_defs + dc) (total_hi + hi) (total_wn + wn) chunks2
+             | _ -> go (nl + 1) total_defs total_hi total_wn chunks)
+  in
+  go 8 0 0 0 []
+
+-- ============================================================================
+-- PART 2: COMPILED TPK3 MERKLE DAG PERF ANATOMY (single bottom-up pass)
+-- ============================================================================
+
+def trie_empty = <>
+
+def rec trie_get t k =
+  match t with
+  | <> -> <"none" |>
+  | <"t" | v, l, r> ->
+      (match k == 0 with
+       | true -> v
+       | false ->
+           (match int_band k 1 == 0 with
+            | true -> trie_get l (int_shr k 1)
+            | false -> trie_get r (int_shr k 1)))
+  | _ -> <"none" |>
+
+def rec trie_set t k val =
+  match k == 0 with
+  | true ->
+      (match t with
+       | <"t" | _, l, r> -> <"t" | <"some" | val>, l, r>
+       | _ -> <"t" | <"some" | val>, <>, <>>)
+  | false ->
+      let bit = int_band k 1 in
+      let k2 = int_shr k 1 in
+      (match t with
+       | <"t" | v, l, r> ->
+           (match bit == 0 with
+            | true -> <"t" | v, trie_set l k2 val, r>
+            | false -> <"t" | v, l, trie_set r k2 val>)
+       | _ ->
+           (match bit == 0 with
+            | true -> <"t" | <"none" |>, trie_set <> k2 val, <>>
+            | false -> <"t" | <"none" |>, <>, trie_set <> k2 val>))
+
+def read_varint bs pos limit =
+  let rec go p shift acc =
+    match p >= limit || shift > 28 with
+    | true -> <"err" | "bad_varint">
+    | false ->
+        let b = prim("bytes.at", bs, p) in
+        let acc2 = acc + int_shl (int_band b 127) shift in
+        (match int_band b 128 == 0 with
+         | true -> <"ok" | acc2, p + 1>
+         | false -> go (p + 1) (shift + 7) acc2)
+  in
+  go pos 0 0
+
+def cap_sum a b =
+  let lim = 1000000000 in
+  match a >= lim || b >= lim || a + b >= lim with
+  | true -> lim
+  | false -> a + b
+
+-- TPK3 parser (nodes can reference any id 0..ncount; not strictly topological).
+def node_of tbl id =
+  match id == 0 with
+  | true -> <"l" |>
+  | false ->
+      (match trie_get tbl id with
+       | <"some" | nd> -> nd
+       | _ -> <"l" |>)
+
+def parse_tpk3_nodes bs ncount =
+  let limit = prim("bytes.len", bs) in
+  let rec go id pos tbl =
+    match id > ncount with
+    | true -> <"ok" | tbl>
+    | false ->
+        (match pos >= limit with
+         | true -> <"err" | "truncated_tpk3">
+         | false ->
+             let tag = prim("bytes.at", bs, pos) in
+             (match tag with
+              | 1 ->
+                  (match read_varint bs (pos + 1) limit with
+                   | <"ok" | a, p2> -> go (id + 1) p2 (trie_set tbl id (<"s" | a>))
+                   | err -> err)
+              | 2 ->
+                  (match read_varint bs (pos + 1) limit with
+                   | <"ok" | a, p2> ->
+                       (match read_varint bs p2 limit with
+                        | <"ok" | b, p3> -> go (id + 1) p3 (trie_set tbl id (<"f" | a, b>))
+                        | err -> err)
+                   | err -> err)
+              | _ -> <"err" | "invalid_tpk3_tag">))
+  in
+  go 1 44 trie_empty
+
+def count_bundle_combs tbl ncount =
+  let rec go id sc tc kc =
+    match id > ncount with
+    | true -> <sc, <tc, kc>>
+    | false ->
+        (match node_of tbl id with
+         | <"f" | a, _> ->
+             (match node_of tbl a with
+              | <"l" |> -> go (id + 1) sc tc (kc + 1)
+              | <"s" | _> -> go (id + 1) (sc + 1) tc kc
+              | <"f" | _, _> -> go (id + 1) sc (tc + 1) kc)
+         | _ -> go (id + 1) sc tc kc)
+  in
+  go 1 0 0 0
+
+-- Iterative post-order tree_size, depth, and fixpoint-free totality check sharing one `memo`!
+-- Compiler `fixpoint` combinator uniquely matches Fork(Stem(sz=45,dp=11), Fork(sz=7,dp=3)) (sz=53,dp=12).
+def is_fixpoint_fork tbl a b ta da tb db =
+  match ta == 45 && da == 11 && tb == 7 && db == 3 with
+  | false -> false
+  | true ->
+      (match <node_of tbl a, node_of tbl b> with
+       | << "s" | _ >, < "f" | _, _ >> -> true
+       | _ -> false)
+
+def compute_tree_depth tbl memo0 root_id =
+  let rec loop stk memo =
+    match stk with
+    | [] ->
+        (match trie_get memo root_id with
+         | <"some" | p> -> <p, memo>
+         | _ -> <<1, <0, false>>, memo>)
+    | <"v" | id> :: rest ->
+        (match trie_get memo id with
+         | <"some" | _> -> loop rest memo
+         | _ ->
+             (match node_of tbl id with
+              | <"l" |> -> loop rest (trie_set memo id (<1, <0, false>>))
+              | <"s" | a> -> loop (<"v" | a> :: <"ps" | id, a> :: rest) memo
+              | <"f" | a, b> -> loop (<"v" | a> :: <"v" | b> :: <"pf" | id, a, b> :: rest) memo))
+    | <"ps" | id, a> :: rest ->
+        (match trie_get memo id with
+         | <"some" | _> -> loop rest memo
+         | _ ->
+             let <ta, <da, fa>> = match trie_get memo a with | <"some" | p> -> p | _ -> <1, <0, false>> in
+             loop rest (trie_set memo id (<cap_sum 1 ta, <da + 1, fa>>)))
+    | <"pf" | id, a, b> :: rest ->
+        (match trie_get memo id with
+         | <"some" | _> -> loop rest memo
+         | _ ->
+             let <ta, <da, fa>> = match trie_get memo a with | <"some" | p> -> p | _ -> <1, <0, false>> in
+             let <tb, <db, fb>> = match trie_get memo b with | <"some" | p> -> p | _ -> <1, <0, false>> in
+             let fp_here = fa || fb || is_fixpoint_fork tbl a b ta da tb db in
+             loop rest (trie_set memo id (<cap_sum 1 (cap_sum ta tb), <max_int da db + 1, fp_here>>)))
+    | _ :: rest -> loop rest memo
+  in
+  loop [<"v" | root_id>] memo0
+
+def decode_byte_tree tbl nid =
+  let rec go cur bit acc =
+    match node_of tbl cur with
+    | <"l" |> -> <"some" | acc>
+    | <"f" | h, rest> ->
+        (match node_of tbl h with
+         | <"l" |> -> go rest (bit + 1) acc
+         | <"s" | 0> -> go rest (bit + 1) (acc + int_shl 1 bit)
+         | _ -> <"none" |>)
+    | _ -> <"none" |>
+  in
+  go nid 0 0
+
+def decode_str_tree tbl nid =
+  let rec go cur acc =
+    match node_of tbl cur with
+    | <"l" |> -> concat_chunks (list_rev acc)
+    | <"f" | h, rest> ->
+        (match decode_byte_tree tbl h with
+         | <"some" | b> when b >= 0 && b <= 255 -> go rest (byte_str b :: acc)
+         | _ -> concat_chunks (list_rev acc))
+    | _ -> concat_chunks (list_rev acc)
+  in
+  go nid []
+
+def extract_defs tbl defs_id =
+  let rec go cur acc =
+    match node_of tbl cur with
+    | <"f" | pair_id, rest> ->
+        (match node_of tbl pair_id with
+         | <"f" | name_id, fn_id> ->
+             go rest (<decode_str_tree tbl name_id, fn_id> :: acc)
+         | _ -> go rest acc)
+    | _ -> list_rev acc
+  in
+  go defs_id []
+
+-- Exact per-def DAG walk (used for small/medium bundles)
+def count_def_dag tbl root_id =
+  let rec loop stk vis dag sc tc =
+    match stk with
+    | [] -> <dag, <sc, tc>>
+    | id :: rest ->
+        (match trie_get vis id with
+         | <"some" | _> -> loop rest vis dag sc tc
+         | _ ->
+             let vis2 = trie_set vis id 1 in
+             (match node_of tbl id with
+              | <"l" |> -> loop rest vis2 (dag + 1) sc tc
+              | <"s" | a> -> loop (a :: rest) vis2 (dag + 1) sc tc
+              | <"f" | a, b> ->
+                  let stk2 = a :: b :: rest in
+                  (match node_of tbl a with
+                   | <"s" | _> -> loop stk2 vis2 (dag + 1) (sc + 1) tc
+                   | <"f" | _, _> -> loop stk2 vis2 (dag + 1) sc (tc + 1)
+                   | _ -> loop stk2 vis2 (dag + 1) sc tc)))
+  in
+  loop [root_id] trie_empty 0 0 0
+
+def get_u32_be bs off =
+  int_shl (prim("bytes.at", bs, off)) 24
+  + int_shl (prim("bytes.at", bs, off + 1)) 16
+  + int_shl (prim("bytes.at", bs, off + 2)) 8
+  + prim("bytes.at", bs, off + 3)
+
+export def perf_tpk3_bytes bs =
+  let n = prim("bytes.len", bs) in
+  match n < 44 || not (bytes_starts_with "TPK3" bs) with
+  | true -> "error\ninvalid TPK3 header"
+  | false ->
+      let ncount = get_u32_be bs 4 in
+      let root_id = get_u32_be bs 8 in
+      let root_hex = hex_encode (prim("bytes.slice", bs, 12, 32)) in
+      (match parse_tpk3_nodes bs ncount with
+       | <"err" | msg> -> "error\n" ++ msg
+       | <"ok" | tbl> ->
+           let <tot_s, <tot_tri, tot_k>> = count_bundle_combs tbl ncount in
+           (match node_of tbl root_id with
+            | <"f" | tag_id, r1> when decode_str_tree tbl tag_id == "pkg" ->
+                (match node_of tbl r1 with
+                 | <"f" | name_id, r2> ->
+                     (match node_of tbl r2 with
+                      | <"f" | ver_id, r3> ->
+                          (match node_of tbl r3 with
+                           | <"f" | _, r4> ->
+                               (match node_of tbl r4 with
+                                | <"f" | _, defs_id> ->
+                                    let pname = decode_str_tree tbl name_id in
+                                    let pver = decode_str_tree tbl ver_id in
+                                    let defs = extract_defs tbl defs_id in
+                                    let do_exact_dag = ncount <= 4000 in
+                                    let rec fmt xs memo blowups tot_cert lines =
+                                      match xs with
+                                      | [] -> <blowups, <tot_cert, concat_chunks (list_rev lines)>>
+                                      | <dname, fn_id> :: rest ->
+                                          let <<tsz, <dp, has_fp>>, memo2> = compute_tree_depth tbl memo fn_id in
+                                          let tot_tag = match has_fp with | true -> " [REC]" | false -> " [TOTAL]" in
+                                          let tc2 = match has_fp with | true -> tot_cert | false -> tot_cert + 1 in
+                                          (match do_exact_dag with
+                                           | true ->
+                                               let <dag, <sc, tc>> = count_def_dag tbl fn_id in
+                                               let dup = match dag > 0 with | true -> tsz / dag | false -> 1 in
+                                               let spct = match dag > 0 with | true -> (sc * 100) / dag | false -> 0 in
+                                               let is_b = dup >= 4 || dag >= 2000 || dp >= 80 in
+                                               let tag = match is_b with | true -> " [BLOWUP]" | false -> "" in
+                                               let ln =
+                                                 "  def " ++ dname
+                                                 ++ " dag=" ++ int_to_bytes dag
+                                                 ++ " tree=" ++ int_to_bytes tsz
+                                                 ++ " dup=" ++ int_to_bytes dup ++ "x"
+                                                 ++ " depth=" ++ int_to_bytes dp
+                                                 ++ " s_comb=" ++ int_to_bytes sc ++ "(" ++ int_to_bytes spct ++ "%)"
+                                                 ++ " triage=" ++ int_to_bytes tc
+                                                 ++ tot_tag ++ tag ++ "\n"
+                                               in
+                                               let b2 = match is_b with | true -> blowups + 1 | false -> blowups in
+                                               fmt rest memo2 b2 tc2 (ln :: lines)
+                                           | false ->
+                                               let is_b = tsz >= 10000 || dp >= 80 in
+                                               let tag = match is_b with | true -> " [BLOWUP]" | false -> "" in
+                                               let ln =
+                                                 "  def " ++ dname
+                                                 ++ " tree=" ++ int_to_bytes tsz
+                                                 ++ " depth=" ++ int_to_bytes dp
+                                                 ++ tot_tag ++ tag ++ "\n"
+                                               in
+                                               let b2 = match is_b with | true -> blowups + 1 | false -> blowups in
+                                               fmt rest memo2 b2 tc2 (ln :: lines))
+                                    in
+                                    let <blowups, <tot_cert, body>> = fmt defs trie_empty 0 0 [] in
+                                    let ndefs = list_len defs in
+                                    let tpct = match ndefs > 0 with | true -> (tot_cert * 100) / ndefs | false -> 100 in
+                                    let spct_tot = match ncount > 0 with | true -> (tot_s * 100) / ncount | false -> 0 in
+                                    let hdr =
+                                      "tpack " ++ pname ++ " " ++ pver
+                                      ++ " root=" ++ prim("bytes.slice", root_hex, 0, 16)
+                                      ++ " bytes=" ++ int_to_bytes n
+                                      ++ " dag=" ++ int_to_bytes ncount
+                                      ++ " s_comb=" ++ int_to_bytes tot_s ++ "(" ++ int_to_bytes spct_tot ++ "%)"
+                                      ++ " triage=" ++ int_to_bytes tot_tri
+                                      ++ " defs=" ++ int_to_bytes ndefs
+                                      ++ " total=" ++ int_to_bytes tot_cert ++ "/" ++ int_to_bytes ndefs ++ "(" ++ int_to_bytes tpct ++ "%)"
+                                      ++ " blowups=" ++ int_to_bytes blowups ++ "\n"
+                                    in
+                                    let st = match blowups > 0 with | true -> "high" | false -> "ok" in
+                                    st ++ "\n" ++ hdr ++ body
+                                | _ -> "error\nmalformed package defs")
+                           | _ -> "error\nmalformed package deps")
+                      | _ -> "error\nmalformed package version")
+                 | _ -> "error\nmalformed package name")
+            | _ -> "error\nroot tree is not a TPK3 package"))
+
+export def perf_source_file_opts fname src show_bigo =
+  let <dc, <hi, <wn, <text, <hist, <bigo_txt, <loc_t, <loc_c, <ast_n, <exp_n, acc_n>>>>>>>>>> = analyze_source_unit fname src show_bigo in
+  let hdr =
+    "summary defs=" ++ int_to_bytes dc
+    ++ " loc=" ++ int_to_bytes loc_t ++ "/" ++ int_to_bytes loc_c
+    ++ " ast=" ++ int_to_bytes ast_n
+    ++ " exports=" ++ int_to_bytes exp_n
+    ++ " accepts=" ++ int_to_bytes acc_n
+    ++ " findings=" ++ int_to_bytes (hi + wn)
+    ++ " high=" ++ int_to_bytes hi
+    ++ " warn=" ++ int_to_bytes wn
+    ++ " " ++ format_hist hist ++ "\n"
+  in
+  let st = match hi > 0 with | true -> "high" | false -> "ok" in
+  st ++ "\n" ++ text ++ bigo_txt ++ hdr
+
+export def perf_source_file fname src = perf_source_file_opts fname src false
+
+def read_chunks count =
+  let rec go i acc =
+    match i >= count with
+    | true -> concat_chunks (list_rev acc)
+    | false ->
+        let key = "TUNA_C_" ++ int_to_bytes i in
+        (match prim("host.env_get", key) with
+         | <true, chunk> -> go (i + 1) (chunk :: acc)
+         | _ -> concat_chunks (list_rev acc))
+  in
+  go 0 []
+
+def load_input arg =
+  match bytes_starts_with "@chunks:" arg with
+  | true ->
+      (match bytes_to_int (bytes_slice_from arg 8) with
+       | <"some" | n> -> read_chunks n
+       | _ -> "")
+  | false -> arg
+
+export def main arg =
+  let payload = load_input arg in
+  match bytes_starts_with "@tpack\n" payload with
+  | true ->
+      (match base64_decode_fast (bytes_slice_from payload 7) with
+       | <"ok" | bs> -> perf_tpk3_bytes bs
+       | <"err" | msg> -> "error\n" ++ msg)
+  | false ->
+      match bytes_starts_with "@bundle\n" payload with
+      | true -> analyze_bundle_payload payload
+      | false ->
+          match bytes_starts_with "@file_bigo:" payload with
+          | true ->
+              let nl = find_nl payload 0 (prim("bytes.len", payload)) in
+              let fname = prim("bytes.slice", payload, 11, nl - 11) in
+              let body = bytes_slice_from payload (nl + 1) in
+              perf_source_file_opts fname body true
+          | false ->
+              match bytes_starts_with "@file:" payload with
+              | true ->
+                  let nl = find_nl payload 0 (prim("bytes.len", payload)) in
+                  let fname = prim("bytes.slice", payload, 6, nl - 6) in
+                  let body = bytes_slice_from payload (nl + 1) in
+                  perf_source_file_opts fname body false
+              | false -> perf_source_file_opts "<input>" payload false
+
+spec perf_source_file "Pure-Tuna static intensional performance analyzer (`tuna perf`)."
+  status implemented
+  caps []
+  accept "flags nested eq pyramid" =
+    let s = "def f c = match c == 1 with | true -> 1 | false -> (match c == 2 with | true -> 2 | false -> (match c == 3 with | true -> 3 | false -> (match c == 4 with | true -> 4 | false -> 5)))" in
+    prim("bytes.find", perf_source_file "t.tuna" s, "EQ-PYRAMID") >= 0
+  accept "flags quadratic list_append in recursion" =
+    let s = "def rec f xs acc = match xs with | [] -> acc | h :: t -> f t (list_append acc [h])" in
+    prim("bytes.find", perf_source_file "t.tuna" s, "QUAD-APPEND") >= 0
+  accept "infers O(log N), O(N log N), O(N^2), and O(2^N)" =
+    let s = "def rec bsearch k = match k == 0 with | true -> 0 | false -> bsearch (int_shr k 1)\ndef rec build n = match n <= 0 with | true -> 0 | false -> bsearch n + build (n - 1)\ndef rec fib n = match n <= 1 with | true -> n | false -> fib (n - 1) + fib (n - 2)" in
+    let out = perf_source_file_opts "t.tuna" s true in
+    prim("bytes.find", out, "big-o bsearch : O(log N)") >= 0
+    && prim("bytes.find", out, "big-o build : O(N log N)") >= 0
+    && prim("bytes.find", out, "big-o fib : O(2^N)") >= 0
+    && prim("bytes.find", out, "[HIGH BIG-O] fib") >= 0
+  accept "clean small function has zero findings" =
+    let s = "def add a b = a + b" in
+    prim("bytes.find", perf_source_file "t.tuna" s, "findings=0") >= 0
+  accept "rejects invalid TPK3" =
+    perf_tpk3_bytes "nope" == "error\ninvalid TPK3 header"

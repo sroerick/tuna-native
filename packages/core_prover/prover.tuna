@@ -1,0 +1,259 @@
+-- core/prover: Pure Tuna Symbolic CBV Equational & Structural-Induction Prover.
+-- Imports core/proof_kernel and synthesizes explicit proof trees that are
+-- machine-checked by check_proof (100% pure Tuna, caps [], zero Rocq).
+
+import "core/proof_kernel"
+
+spec prove_reduce
+  "Automatic symbolic CBV equational prover producing kernel-verified proof trees (caps [])."
+  status implemented
+  caps []
+  accept "proves and kernel-checks K x y = x universally" =
+    let k_comb = <"const" | <>> in
+    let lhs = <"app" | <"app" | <"app" | k_comb, <"const" | <>>>, <"var" | "x">>, <"var" | "y">> in
+    let rhs = <"var" | "x"> in
+    match prove_reduce 32 [] lhs rhs with
+    | <"ok" | pf> -> check_proof [] lhs rhs pf
+    | _           -> false
+  accept "proves and kernel-checks B f g x = f (g x) universally" =
+    -- B f g = S (K f) g = Fork(Stem(Fork(Leaf, f)), g)
+    let bf = <"fork" | <"stem" | <"fork" | <"const" | <>>, <"var" | "f">>>, <"var" | "g">> in
+    let lhs = <"app" | bf, <"var" | "x">> in
+    let rhs = <"app" | <"var" | "f">, <"app" | <"var" | "g">, <"var" | "x">>> in
+    match prove_reduce 32 [] lhs rhs with
+    | <"ok" | pf> -> check_proof [] lhs rhs pf
+    | _           -> false
+  accept "proves and kernel-checks triage identity id(x) = x via prove_cases" =
+    let z = <<>, <>> in
+    let id_node = <"const" | <z, <>>> in
+    let lhs = <"app" | id_node, <"var" | "x">> in
+    let rhs = <"var" | "x"> in
+    match prove_cases 32 [] <"vars" | "x", "a", "l", "r"> lhs rhs with
+    | <"ok" | pf> -> check_proof [] lhs rhs pf
+    | _           -> false
+  accept "proves and kernel-checks universal triage_const(a, x) = a via prove_cases" =
+    let ka = <"fork" | <"const" | <>>, <"var" | "a">> in
+    let kka = <"fork" | <"const" | <>>, ka> in
+    let tri = <"fork" | <"fork" | <"var" | "a">, ka>, kka> in
+    let lhs = <"app" | tri, <"var" | "x">> in
+    let rhs = <"var" | "a"> in
+    match prove_cases 32 [] <"vars" | "x", "u", "v", "w"> lhs rhs with
+    | <"ok" | pf> -> check_proof [] lhs rhs pf
+    | _           -> false
+  accept "proves and kernel-checks structural induction via prove_ind" =
+    let z = <<>, <>> in
+    let id_node = <"const" | <z, <>>> in
+    let lhs = <"app" | id_node, <"var" | "x">> in
+    let rhs = <"var" | "x"> in
+    match prove_ind 32 [] <"vars" | "x", "a", "l", "r"> lhs rhs with
+    | <"ok" | pf> -> check_proof [] lhs rhs pf
+    | _           -> false
+
+-- --- 1. Proof Combinators & Constant Folding ---
+
+export def mk_trans e1 mid e2 p1 p2 =
+  match e1 == mid with
+  | true  -> p2
+  | false ->
+      (match mid == e2 with
+       | true  -> p1
+       | false -> <"trans" | mid, p1, p2>)
+
+export def rec fold_consts e =
+  match e with
+  | <"stem" | a> ->
+      (match fold_consts a with
+       | <"res" | a', pa> ->
+           let p1 = match a == a' with | true -> <"refl" |> | false -> <"cong_stem" | pa> in
+           (match a' with
+            | <"const" | ta> ->
+                let c = <"const" | (<ta>)> in
+                <"res" | c, mk_trans e <"stem" | a'> c p1 <"const_stem" |>>
+            | _ -> <"res" | <"stem" | a'>, p1>)
+       | _ -> <"res" | e, <"refl" |>>)
+  | <"fork" | a, b> ->
+      (match fold_consts a with
+       | <"res" | a', pa> ->
+           (match fold_consts b with
+            | <"res" | b', pb> ->
+                let e1 = <"fork" | a', b'> in
+                let p1 = match e == e1 with | true -> <"refl" |> | false -> <"cong_fork" | pa, pb> in
+                (match a' with
+                 | <"const" | ta> ->
+                     (match b' with
+                      | <"const" | tb> ->
+                          let c = <"const" | (<ta, tb>)> in
+                          <"res" | c, mk_trans e e1 c p1 <"const_fork" |>>
+                      | _ -> <"res" | e1, p1>)
+                 | _ -> <"res" | e1, p1>)
+            | _ -> <"res" | e, <"refl" |>>)
+       | _ -> <"res" | e, <"refl" |>>)
+  | _ -> <"res" | e, <"refl" |>>
+
+-- --- 2. Hypothesis Lookup & Head Constant Unfolding ---
+
+def find_hyp target ctx =
+  let rec go xs =
+    match xs with
+    | [] -> <"none" |>
+    | <"eq" | a, b> :: rest ->
+        (match a == target with
+         | true  -> <"some" | b, <"hyp" |>>
+         | false -> go rest)
+    | _ :: rest -> go rest
+  in
+  go ctx
+
+def unfold_const e =
+  match e with
+  | <"const" | <a, b>> -> <"some" | <"fork" | <"const" | a>, <"const" | b>>, <"sym" | <"const_fork" |>>>
+  | <"const" | <a>>    -> <"some" | <"stem" | <"const" | a>>, <"sym" | <"const_stem" |>>>
+  | _                  -> <"none" |>
+
+-- --- 3. Single-Step Symbolic CBV Reducer ---
+
+def step_app_beta f x =
+  match f with
+  | <"const" | <>> -> <"some" | <"stem" | x>, <"beta_leaf" |>>
+  | <"stem" | a> -> <"some" | <"fork" | a, x>, <"beta_stem" |>>
+  | <"fork" | <"const" | <>>, y> ->
+      (match is_val_expr y && is_val_expr x with
+       | true  -> <"some" | y, <"beta_k" |>>
+       | false -> <"none" |>)
+  | <"fork" | <"stem" | a>, b> ->
+      (match is_val_expr a && is_val_expr b && is_val_expr x with
+       | true  -> <"some" | <"app" | <"app" | a, x>, <"app" | b, x>>, <"beta_s" |>>
+       | false -> <"none" |>)
+  | <"fork" | <"fork" | a, b>, c> ->
+      (match is_val_expr a && is_val_expr b && is_val_expr c with
+       | false -> <"none" |>
+       | true ->
+           (match x with
+            | <"const" | <>> -> <"some" | a, <"beta_tri" |>>
+            | <"stem" | u> ->
+                (match is_val_expr u with
+                 | true  -> <"some" | <"app" | b, u>, <"beta_tri" |>>
+                 | false -> <"none" |>)
+            | <"fork" | u, v> ->
+                (match is_val_expr u && is_val_expr v with
+                 | true  -> <"some" | <"app" | <"app" | c, u>, v>, <"beta_tri" |>>
+                 | false -> <"none" |>)
+            | _ ->
+                (match unfold_const x with
+                 | <"some" | x', px> -> <"some" | <"app" | f, x'>, <"cong_app" | <"refl" |>, px>>
+                 | _ -> <"none" |>)))
+  | <"fork" | head_c, b> ->
+      (match unfold_const head_c with
+       | <"some" | h', ph> ->
+           <"some" | <"app" | <"fork" | h', b>, x>, <"cong_app" | <"cong_fork" | ph, <"refl" |>>, <"refl" |>>>
+       | _ -> <"none" |>)
+  | _ ->
+      (match unfold_const f with
+       | <"some" | f', pf> -> <"some" | <"app" | f', x>, <"cong_app" | pf, <"refl" |>>>
+       | _ -> <"none" |>)
+
+def step_cbv ctx e =
+  let rec go t =
+    match find_hyp t ctx with
+    | <"some" | rhs, ph> -> <"some" | rhs, ph>
+    | _ ->
+        (match t with
+         | <"stem" | a> ->
+             (match go a with
+              | <"some" | a', pa> -> <"some" | <"stem" | a'>, <"cong_stem" | pa>>
+              | _ -> <"none" |>)
+         | <"fork" | a, b> ->
+             (match go a with
+              | <"some" | a', pa> -> <"some" | <"fork" | a', b>, <"cong_fork" | pa, <"refl" |>>>
+              | _ ->
+                  (match go b with
+                   | <"some" | b', pb> -> <"some" | <"fork" | a, b'>, <"cong_fork" | <"refl" |>, pb>>
+                   | _ -> <"none" |>))
+         | <"app" | f, x> ->
+             (match go f with
+              | <"some" | f', pf> -> <"some" | <"app" | f', x>, <"cong_app" | pf, <"refl" |>>>
+              | _ ->
+                  (match go x with
+                   | <"some" | x', px> -> <"some" | <"app" | f, x'>, <"cong_app" | <"refl" |>, px>>
+                   | _ -> step_app_beta f x))
+         | _ -> <"none" |>)
+  in
+  go e
+
+-- --- 4. Multi-Step Normalizer & Tactics ---
+
+export def normalize_cbv fuel ctx e0 =
+  let rec loop state =
+    match state with
+    | <"st" | n, cur, pf> ->
+        (match n <= 0 with
+         | true -> <"res" | cur, pf>
+         | false ->
+             (match step_cbv ctx cur with
+              | <"some" | nxt, p_step> ->
+                  loop <"st" | n - 1, nxt, mk_trans e0 cur nxt pf p_step>
+              | _ -> <"res" | cur, pf>))
+    | _ -> <"res" | e0, <"refl" |>>
+  in
+  loop <"st" | fuel, e0, <"refl" |>>
+
+def norm_and_fold fuel ctx e =
+  match normalize_cbv fuel ctx e with
+  | <"res" | nf, p1> ->
+      (match fold_consts nf with
+       | <"res" | nf2, p2> -> <"res" | nf2, mk_trans e nf nf2 p1 p2>
+       | _ -> <"res" | nf, p1>)
+  | _ -> <"res" | e, <"refl" |>>
+
+export def prove_reduce fuel ctx lhs rhs =
+  match norm_and_fold fuel ctx lhs with
+  | <"res" | nl, pl> ->
+      (match norm_and_fold fuel ctx rhs with
+       | <"res" | nr, pr> ->
+           (match nl == nr with
+            | true  -> <"ok" | mk_trans lhs nl rhs pl <"sym" | pr>>
+            | false -> <"err" | "normal_forms_differ">)
+       | _ -> <"err" | "rhs_norm_failed">)
+  | _ -> <"err" | "lhs_norm_failed">
+
+export def prove_cases fuel ctx vars lhs rhs =
+  match vars with
+  | <"vars" | v, a, l, r> ->
+      let cL = subst_ctx v <"const" | <>> ctx in
+      let rL = prove_reduce fuel cL (subst_expr v <"const" | <>> lhs) (subst_expr v <"const" | <>> rhs) in
+      let repS = <"stem" | <"var" | a>> in
+      let rS = prove_reduce fuel (subst_ctx v repS ctx) (subst_expr v repS lhs) (subst_expr v repS rhs) in
+      let repF = <"fork" | <"var" | l>, <"var" | r>> in
+      let rF = prove_reduce fuel (subst_ctx v repF ctx) (subst_expr v repF lhs) (subst_expr v repF rhs) in
+      (match rL with
+       | <"ok" | pL> ->
+           (match rS with
+            | <"ok" | pS> ->
+                (match rF with
+                 | <"ok" | pF> -> <"ok" | <"cases" | vars, <"branches" | pL, pS, pF>>>
+                 | _ -> <"err" | "cases_fork_failed">)
+            | _ -> <"err" | "cases_stem_failed">)
+       | _ -> <"err" | "cases_leaf_failed">)
+  | _ -> <"err" | "expected_vars_rose">
+
+export def prove_ind fuel ctx vars lhs rhs =
+  match vars with
+  | <"vars" | v, a, l, r> ->
+      let rL = prove_reduce fuel ctx (subst_expr v <"const" | <>> lhs) (subst_expr v <"const" | <>> rhs) in
+      let ihS = <"eq" | subst_expr v <"var" | a> lhs, subst_expr v <"var" | a> rhs> in
+      let repS = <"stem" | <"var" | a>> in
+      let rS = prove_reduce fuel (ihS :: ctx) (subst_expr v repS lhs) (subst_expr v repS rhs) in
+      let ihL = <"eq" | subst_expr v <"var" | l> lhs, subst_expr v <"var" | l> rhs> in
+      let ihR = <"eq" | subst_expr v <"var" | r> lhs, subst_expr v <"var" | r> rhs> in
+      let repF = <"fork" | <"var" | l>, <"var" | r>> in
+      let rF = prove_reduce fuel (ihL :: ihR :: ctx) (subst_expr v repF lhs) (subst_expr v repF rhs) in
+      (match rL with
+       | <"ok" | pL> ->
+           (match rS with
+            | <"ok" | pS> ->
+                (match rF with
+                 | <"ok" | pF> -> <"ok" | <"ind" | vars, <"branches" | pL, pS, pF>>>
+                 | _ -> <"err" | "ind_fork_failed">)
+            | _ -> <"err" | "ind_stem_failed">)
+       | _ -> <"err" | "ind_leaf_failed">)
+  | _ -> <"err" | "expected_vars_rose">

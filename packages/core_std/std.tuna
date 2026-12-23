@@ -1,0 +1,641 @@
+-- core/std: Modular Tuna Standard Library (pure Tree Calculus -> .tpack, caps [])
+
+spec core_std
+  "Modular Tuna standard library: lists, options, results, KV maps, and native PackBytes helpers."
+  status implemented
+  caps []
+  accept "list_filter and list_len" =
+    ([ 1; 2; 3; 4; 5 ] |> list_filter (fn x -> x > 2) |> list_len) == 3
+  accept "list_fold sums elements" =
+    list_fold (fn a b -> a + b) 0 [ 10; 20; 30 ] == 60
+  accept "list_append, list_mem, list_any, list_all" =
+    list_append [ 1; 2 ] [ 3; 4 ] == [ 1; 2; 3; 4 ]
+    && list_mem 3 [ 1; 2; 3 ]
+    && not (list_mem 9 [ 1; 2; 3 ])
+    && list_any (fn x -> x > 2) [ 1; 2; 3 ]
+    && list_all (fn x -> x > 0) [ 1; 2; 3 ]
+  accept "list_nth, list_take, list_drop" =
+    list_nth 1 [ 10; 20; 30 ] == <"some" | 20>
+    && list_nth 5 [ 10; 20 ] == <"none" |>
+    && list_take 2 [ 1; 2; 3; 4 ] == [ 1; 2 ]
+    && list_drop 2 [ 1; 2; 3; 4 ] == [ 3; 4 ]
+  accept "option and result helpers" =
+    option_unwrap_or 0 <"some" | 42> == 42
+    && option_unwrap_or 7 <"none" |> == 7
+    && option_map (fn x -> x + 1) <"some" | 41> == <"some" | 42>
+    && option_bind (fn x -> <"some" | x + 1>) <"some" | 41> == <"some" | 42>
+    && option_bind (fn x -> <"some" | x + 1>) <"none" |> == <"none" |>
+    && option_ok_or "missing" <"some" | 42> == <"ok" | 42>
+    && option_ok_or "missing" <"none" |> == <"err" | "missing">
+    && result_unwrap_or 0 <"ok" | 99> == 99
+    && result_unwrap_or 7 <"err" | "nope"> == 7
+    && result_map (fn x -> x * 2) <"ok" | 21> == <"ok" | 42>
+    && result_bind (fn x -> <"ok" | x + 1>) <"ok" | 41> == <"ok" | 42>
+    && result_bind (fn x -> <"ok" | x + 1>) <"err" | "bad"> == <"err" | "bad">
+    && result_map_err (fn e -> "err:" ++ e) <"err" | "bad"> == <"err" | "err:bad">
+  accept "KV map get, set, del, has, keys" =
+    let m0 = kv_set "a" 1 (kv_set "b" 2 []) in
+    let m1 = kv_set "a" 10 m0 in
+    kv_get "a" m1 == <"some" | 10>
+    && kv_get "b" m1 == <"some" | 2>
+    && kv_has "a" m1
+    && not (kv_has "a" (kv_del "a" m1))
+    && kv_keys m1 == [ "b"; "a" ]
+  accept "PackBytes prefix, suffix, split, join, trim, replace, ints" =
+    bytes_starts_with "tcvm" "tcvm-core"
+    && bytes_ends_with "-core" "tcvm-core"
+    && bytes_contains "tcvm-core" "vm-"
+    && bytes_find "abcdef" "de" == 3
+    && bytes_split "," "a,b,c" == [ "a"; "b"; "c" ]
+    && bytes_join "-" [ "a"; "b"; "c" ] == "a-b-c"
+    && bytes_trim "  \t hello \r\n " == "hello"
+    && bytes_replace "foo" "bar" "foo-1-foo" == "bar-1-bar"
+    && int_to_bytes (-42) == "-42"
+    && bytes_to_int "42" == <"some" | 42>
+    && bytes_to_int "nope" == <"none" |>
+  accept "PackInt bitwise and shift helpers" =
+    int_band 240 170 == 160
+    && int_bor 240 15 == 255
+    && int_bxor 255 170 == 85
+    && int_bnot 0 == -1
+    && int_bnot (-42) == 41
+    && int_shl 3 4 == 48
+    && int_shl 1 64 == 0
+    && int_shr 48 4 == 3
+    && int_shr (-1) 60 == 15
+    && int_shr (-1) 64 == 0
+    && int_ashr (-1) 60 == -1
+    && int_ashr (-16) 2 == -4
+    && int_ashr (-1) 64 == -1
+
+  accept "min_int, max_int, clamp" =
+    min_int 3 7 == 3
+    && max_int 3 7 == 7
+    && clamp 0 10 (-5) == 0
+    && clamp 0 10 5 == 5
+    && clamp 0 10 99 == 10
+  accept "safe_slice, safe_slice_from, safe_at" =
+    safe_slice "abcdef" 2 3 == "cde"
+    && safe_slice "abc" (-1) 2 == ""
+    && safe_slice "abc" 2 99 == "c"
+    && safe_slice "abc" 3 1 == ""
+    && safe_slice_from "abc" 1 == "bc"
+    && safe_slice_from "abc" (-1) == ""
+    && safe_at "abc" 1 == 98
+    && safe_at "abc" 9 == -1
+    && safe_at "abc" (-1) == -1
+  accept "bytes_cmp and ordering" =
+    bytes_cmp "abc" "abc" == 0
+    && bytes_cmp "abc" "abd" == -1
+    && bytes_cmp "abd" "abc" == 1
+    && bytes_cmp "ab" "abc" == -1
+    && bytes_cmp "" "a" == -1
+    && bytes_lt "abc" "abd"
+    && bytes_le "abc" "abc"
+    && bytes_gt "abd" "abc"
+    && bytes_ge "abc" "abc"
+  accept "split_half and sorting" =
+    (match split_half [1; 2; 3; 4; 5] with
+     | <l, r> -> l == [1; 2] && r == [3; 4; 5]
+     | _      -> false)
+    && sort_bytes ["c"; "a"; "b"; "a"] == ["a"; "a"; "b"; "c"]
+    && sort_by (fn x y -> match x < y with | true -> -1 | false -> (match x > y with | true -> 1 | false -> 0)) [3; 1; 2; 1] == [1; 1; 2; 3]
+  accept "dedup and has_dups" =
+    dedup [1; 2; 1; 3; 2] == [1; 2; 3]
+    && has_dups [1; 2; 1]
+    && not (has_dups [1; 2; 3])
+  accept "ctype and hex helpers" =
+    is_digit 48 && is_digit 57 && not (is_digit 47)
+    && is_upper 65 && is_lower 97 && is_alpha 90 && is_alpha 122
+    && is_alnum 48 && is_hex 102 && is_hex 70 && not (is_hex 103)
+    && hex_val 48 == 0 && hex_val 57 == 9
+    && hex_val 97 == 10 && hex_val 102 == 15
+    && hex_val 65 == 10 && hex_val 70 == 15
+    && hex_val 103 == -1
+  accept "byte_str, ascii_lower, pow2, kv_sort" =
+    bytes_len byte_lut == 256
+    && byte_str 65 == "A"
+    && bytes_at (byte_str 0) 0 == 0
+    && bytes_at (byte_str 255) 0 == 255
+    && ascii_lower "AbC-123" == "abc-123"
+    && pow2 0 == 1
+    && pow2 10 == 1024
+    && pow2 32 == 4294967296
+    && kv_sort [<"b", 2>; <"a", 1>; <"c", 3>] == [<"a", 1>; <"b", 2>; <"c", 3>]
+
+-- --- 1. List Helpers ---
+
+def rec list_len xs =
+  match xs with
+  | []     -> 0
+  | _ :: t -> 1 + list_len t
+
+def rec list_rev_acc acc xs =
+  match xs with
+  | []     -> acc
+  | h :: t -> list_rev_acc (h :: acc) t
+
+def list_rev xs = list_rev_acc [] xs
+
+def list_append xs ys =
+  let rec go l =
+    match l with
+    | []     -> ys
+    | h :: t -> h :: go t
+  in
+  go xs
+
+def rec list_concat xss =
+  match xss with
+  | []     -> []
+  | h :: t -> list_append h (list_concat t)
+
+def list_map f xs =
+  let rec go l =
+    match l with
+    | []     -> []
+    | h :: t -> f h :: go t
+  in
+  go xs
+
+def list_filter p xs =
+  let rec go l =
+    match l with
+    | []              -> []
+    | h :: t when p h -> h :: go t
+    | _ :: t          -> go t
+  in
+  go xs
+
+def list_fold f acc xs =
+  let rec go st =
+    match st with
+    | <a, []>     -> a
+    | <a, h :: t> -> go (<f a h, t>)
+    | _           -> acc
+  in
+  go (<acc, xs>)
+
+def list_any p xs =
+  let rec go l =
+    match l with
+    | []     -> false
+    | h :: t -> p h || go t
+  in
+  go xs
+
+def list_all p xs =
+  let rec go l =
+    match l with
+    | []     -> true
+    | h :: t -> p h && go t
+  in
+  go xs
+
+def list_mem x xs =
+  let rec go l =
+    match l with
+    | []     -> false
+    | h :: t -> h == x || go t
+  in
+  go xs
+
+def list_nth idx xs =
+  let rec go st =
+    match st with
+    | <_, []>             -> <"none" |>
+    | <n, h :: _> when n == 0 -> <"some" | h>
+    | <n, _ :: t> when n > 0  -> go (<n - 1, t>)
+    | _                   -> <"none" |>
+  in
+  go (<idx, xs>)
+
+def list_take n xs =
+  let rec go st =
+    match st with
+    | <k, _> when k <= 0 -> []
+    | <_, []>            -> []
+    | <k, h :: t>        -> h :: go (<k - 1, t>)
+    | _                  -> []
+  in
+  go (<n, xs>)
+
+def list_drop n xs =
+  let rec go st =
+    match st with
+    | <k, l> when k <= 0 -> l
+    | <_, []>            -> []
+    | <k, _ :: t>        -> go (<k - 1, t>)
+    | _                  -> []
+  in
+  go (<n, xs>)
+
+-- --- 2. Option & Result Helpers ---
+
+def option_is_some o =
+  match o with
+  | <"some" | _> -> true
+  | _            -> false
+
+def option_unwrap_or default o =
+  match o with
+  | <"some" | v> -> v
+  | _            -> default
+
+def option_map f o =
+  match o with
+  | <"some" | v> -> <"some" | f v>
+  | _            -> <"none" |>
+
+def option_bind f o =
+  match o with
+  | <"some" | v> -> f v
+  | _            -> <"none" |>
+
+def option_ok_or err o =
+  match o with
+  | <"some" | v> -> <"ok" | v>
+  | _            -> <"err" | err>
+
+def result_is_ok r =
+  match r with
+  | <"ok" |>   -> true
+  | <"ok" | _> -> true
+  | _          -> false
+
+def result_unwrap_or default r =
+  match r with
+  | <"ok" | v> -> v
+  | _          -> default
+
+def result_map f r =
+  match r with
+  | <"ok" | v> -> <"ok" | f v>
+  | other      -> other
+
+def result_bind f r =
+  match r with
+  | <"ok" | v> -> f v
+  | other      -> other
+
+def result_map_err f r =
+  match r with
+  | <"err" | e> -> <"err" | f e>
+  | other       -> other
+
+-- --- 3. KV / Assoc-List Helpers (list of <k, v> pairs) ---
+
+def kv_get key kvs =
+  let rec go l =
+    match l with
+    | []                  -> <"none" |>
+    | <k, v> :: _ when k == key -> <"some" | v>
+    | _ :: t              -> go t
+  in
+  go kvs
+
+def kv_has key kvs = option_is_some (kv_get key kvs)
+
+def kv_del key kvs =
+  let rec go l =
+    match l with
+    | []                  -> []
+    | <k, _> :: t when k == key -> go t
+    | h :: t              -> h :: go t
+  in
+  go kvs
+
+def kv_set key val kvs =
+  let rec go l =
+    match l with
+    | []                  -> [ <key, val> ]
+    | <k, _> :: t when k == key -> <key, val> :: t
+    | h :: t              -> h :: go t
+  in
+  go kvs
+
+def kv_keys kvs =
+  let rec go l =
+    match l with
+    | []          -> []
+    | <k, _> :: t -> k :: go t
+    | _ :: t      -> go t
+  in
+  go kvs
+
+-- --- 4. PackBytes & Int Conversion Helpers ---
+
+def bytes_len s = prim("bytes.len", s)
+
+def bytes_slice s start len = prim("bytes.slice", s, start, len)
+
+def bytes_at s idx = prim("bytes.at", s, idx)
+
+def bytes_find hay needle = prim("bytes.find", hay, needle)
+
+def bytes_sha256 s = prim("bytes.sha256", s)
+
+def int_to_bytes n = prim("int.to_bytes", n)
+
+def bytes_to_int s =
+  match prim("bytes.to_int", s) with
+  | <true, n> -> <"some" | n>
+  | _         -> <"none" |>
+
+def bytes_starts_with prefix s =
+  let plen = prim("bytes.len", prefix) in
+  let slen = prim("bytes.len", s) in
+  plen <= slen && prim("bytes.eq", prim("bytes.slice", s, 0, plen), prefix)
+
+def bytes_ends_with suffix s =
+  let ulen = prim("bytes.len", suffix) in
+  let slen = prim("bytes.len", s) in
+  ulen <= slen && prim("bytes.eq", prim("bytes.slice", s, slen - ulen, ulen), suffix)
+
+def bytes_contains hay needle = prim("bytes.find", hay, needle) >= 0
+
+def bytes_slice_from s start =
+  let n = prim("bytes.len", s) in
+  match start >= n with
+  | true  -> ""
+  | false -> prim("bytes.slice", s, start, n - start)
+
+def bytes_split_first sep s =
+  let pos = prim("bytes.find", s, sep) in
+  let slen = prim("bytes.len", sep) in
+  match pos < 0 with
+  | true  -> <"none" |>
+  | false -> <"some" | prim("bytes.slice", s, 0, pos), bytes_slice_from s (pos + slen)>
+
+def bytes_split sep s =
+  let slen = prim("bytes.len", sep) in
+  match slen == 0 with
+  | true  -> [ s ]
+  | false ->
+      let rec go rem =
+        let pos = prim("bytes.find", rem, sep) in
+        match pos < 0 with
+        | true  -> [ rem ]
+        | false ->
+            prim("bytes.slice", rem, 0, pos)
+            :: go (bytes_slice_from rem (pos + slen))
+      in
+      go s
+
+def bytes_join sep xs =
+  let rec merge4 ys acc =
+    match ys with
+    | [] -> list_rev acc
+    | [ a ] -> list_rev (a :: acc)
+    | [ a; b ] -> list_rev ((a ++ sep ++ b) :: acc)
+    | [ a; b; c ] -> list_rev ((a ++ sep ++ b ++ sep ++ c) :: acc)
+    | a :: b :: c :: d :: rest ->
+        merge4 rest (((a ++ sep ++ b) ++ (sep ++ c ++ sep ++ d)) :: acc)
+  in
+  let rec go cur =
+    match cur with
+    | [] -> ""
+    | [ one ] -> one
+    | _ -> go (merge4 cur [])
+  in
+  go xs
+
+def is_ws_byte c =
+  c == 32 || c == 9 || c == 10 || c == 13
+
+def bytes_trim s =
+  let n = prim("bytes.len", s) in
+  let rec find_l i =
+    match i < n && is_ws_byte (prim("bytes.at", s, i)) with
+    | true  -> find_l (i + 1)
+    | false -> i
+  in
+  let rec find_r j =
+    match j > 0 && is_ws_byte (prim("bytes.at", s, j - 1)) with
+    | true  -> find_r (j - 1)
+    | false -> j
+  in
+  let l = find_l 0 in
+  let r = find_r n in
+  match r <= l with
+  | true  -> ""
+  | false -> prim("bytes.slice", s, l, r - l)
+
+def bytes_replace needle repl s =
+  match prim("bytes.len", needle) == 0 with
+  | true  -> s
+  | false -> bytes_join repl (bytes_split needle s)
+
+-- --- 5. Pure PackInt Bitwise & Shift Helpers ---
+
+def int_band a b = prim("int.band", a, b)
+
+def int_bor a b = prim("int.bor", a, b)
+
+def int_bxor a b = prim("int.bxor", a, b)
+
+def int_bnot a = prim("int.bnot", a)
+
+def int_shl a b = prim("int.shl", a, b)
+
+def int_shr a b = prim("int.shr", a, b)
+
+def int_ashr a b = prim("int.ashr", a, b)
+
+-- --- 6. Shared Ergonomics Helpers ---
+
+def min_int a b =
+  match a <= b with
+  | true  -> a
+  | false -> b
+
+def max_int a b =
+  match a >= b with
+  | true  -> a
+  | false -> b
+
+def clamp lo hi x =
+  match x < lo with
+  | true  -> lo
+  | false ->
+      (match x > hi with
+       | true  -> hi
+       | false -> x)
+
+def safe_slice s start len =
+  let n = bytes_len s in
+  match start < 0 || len <= 0 || start >= n with
+  | true  -> ""
+  | false ->
+      let take = min_int len (n - start) in
+      bytes_slice s start take
+
+def safe_slice_from s start =
+  let n = bytes_len s in
+  match start < 0 || start >= n with
+  | true  -> ""
+  | false -> bytes_slice s start (n - start)
+
+def safe_at s idx =
+  match idx < 0 || idx >= bytes_len s with
+  | true  -> -1
+  | false -> bytes_at s idx
+
+def safe_at_opt s idx =
+  match idx < 0 || idx >= bytes_len s with
+  | true  -> <"none" |>
+  | false -> <"some" | bytes_at s idx>
+
+def bytes_cmp a b =
+  match a == b with
+  | true  -> 0
+  | false ->
+      let la = bytes_len a in
+      let lb = bytes_len b in
+      let min_l = min_int la lb in
+      let rec go i =
+        match i >= min_l with
+        | true ->
+            (match la < lb with
+             | true  -> -1
+             | false -> 1)
+        | false ->
+            let ca = bytes_at a i in
+            let cb = bytes_at b i in
+            (match ca == cb with
+             | true  -> go (i + 1)
+             | false ->
+                 (match ca < cb with
+                  | true  -> -1
+                  | false -> 1))
+      in
+      go 0
+
+def bytes_lt a b = bytes_cmp a b < 0
+def bytes_le a b = bytes_cmp a b <= 0
+def bytes_gt a b = bytes_cmp a b > 0
+def bytes_ge a b = bytes_cmp a b >= 0
+
+def is_digit c = c >= 48 && c <= 57
+
+def is_upper c = c >= 65 && c <= 90
+
+def is_lower c = c >= 97 && c <= 122
+
+def is_alpha c = is_upper c || is_lower c
+
+def is_alnum c = is_digit c || is_alpha c
+
+def is_hex c = is_digit c || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+
+def hex_val c =
+  match c >= 48 && c <= 57 with
+  | true  -> c - 48
+  | false ->
+      (match c >= 97 && c <= 102 with
+       | true  -> c - 87
+       | false ->
+           (match c >= 65 && c <= 70 with
+            | true  -> c - 55
+            | false -> -1))
+
+def byte_lut = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\x3e\x3f\x40\x41\x42\x43\x44\x45\x46\x47\x48\x49\x4a\x4b\x4c\x4d\x4e\x4f\x50\x51\x52\x53\x54\x55\x56\x57\x58\x59\x5a\x5b\x5c\x5d\x5e\x5f\x60\x61\x62\x63\x64\x65\x66\x67\x68\x69\x6a\x6b\x6c\x6d\x6e\x6f\x70\x71\x72\x73\x74\x75\x76\x77\x78\x79\x7a\x7b\x7c\x7d\x7e\x7f\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff"
+
+def byte_str b =
+  let idx = ((b % 256) + 256) % 256 in
+  bytes_slice byte_lut idx 1
+
+def ascii_lower s =
+  let n = bytes_len s in
+  let rec go i =
+    match i >= n with
+    | true  -> ""
+    | false ->
+        let c = bytes_at s i in
+        let c2 =
+          match c >= 65 && c <= 90 with
+          | true  -> c + 32
+          | false -> c
+        in
+        byte_str c2 ++ go (i + 1)
+  in
+  go 0
+
+def split_half xs =
+  let rec go st =
+    match st with
+    | <slow, <_ :: _ :: frest, rev_left>> ->
+        (match slow with
+         | h :: srest -> go (<srest, <frest, h :: rev_left>>)
+         | []         -> <list_rev rev_left, []>)
+    | <slow, <_, rev_left>> -> <list_rev rev_left, slow>
+    | _ -> <xs, []>
+  in
+  go (<xs, <xs, []>>)
+
+def merge_by cmp xs ys =
+  let rec go st =
+    match st with
+    | <[], r> -> r
+    | <l, []> -> l
+    | <hl :: tl, hr :: tr> ->
+        (match cmp hl hr <= 0 with
+         | true  -> hl :: go (<tl, hr :: tr>)
+         | false -> hr :: go (<hl :: tl, tr>))
+    | _ -> []
+  in
+  go (<xs, ys>)
+
+def sort_by cmp xs =
+  let rec go l =
+    match l with
+    | []    -> []
+    | [ x ] -> [ x ]
+    | _ ->
+        (match split_half l with
+         | <left, right> -> merge_by cmp (go left) (go right)
+         | _             -> l)
+  in
+  go xs
+
+def sort_bytes xs = sort_by bytes_cmp xs
+
+def dedup xs =
+  let rec go st =
+    match st with
+    | <_, <rev_acc, []>> -> list_rev rev_acc
+    | <seen, <rev_acc, h :: t>> ->
+        (match list_mem h seen with
+         | true  -> go (<seen, <rev_acc, t>>)
+         | false -> go (<h :: seen, <h :: rev_acc, t>>))
+    | _ -> []
+  in
+  go (<[], <[], xs>>)
+
+def has_dups xs =
+  let rec go st =
+    match st with
+    | <_, []> -> false
+    | <seen, h :: t> ->
+        (match list_mem h seen with
+         | true  -> true
+         | false -> go (<h :: seen, t>))
+    | _ -> false
+  in
+  go (<[], xs>)
+
+def kv_sort kvs =
+  let cmp_pair p1 p2 =
+    match <p1, p2> with
+    | <<k1, _>, <k2, _>> -> bytes_cmp k1 k2
+    | _ -> 0
+  in
+  sort_by cmp_pair kvs
+
+def pow2 n =
+  let rec go k acc =
+    match k <= 0 with
+    | true  -> acc
+    | false -> go (k - 1) (acc * 2)
+  in
+  go n 1

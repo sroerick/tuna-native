@@ -1,0 +1,39 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+bin/tcvm verify native/core_aot_x64.tpack 2>&1 | tee "$tmp/compiler.log"
+if ! grep -Fxq 'PASS alias and nonconstant offset' "$tmp/compiler.log"; then
+  echo 'Missing slice code generation tests in the AOT bundle. Run ./bootstrap.' >&2
+  exit 1
+fi
+
+cat > "$tmp/bounds.tuna" <<'TUNA'
+import "core/std" [bytes_slice as cut]
+
+export def probe s i =
+  cut s i 2 == "ab" && prim("bytes.slice", s, i, 2) != "ba"
+
+export def binary s = cut s 1 9 == "a\x00bcdefg\xff"
+export def differs s i = cut s i 2 != "ab"
+
+export def main s =
+  if probe s (-1) && probe s 0 && probe s 3
+    && not (probe s 1) && not (probe s 4) && not (probe s 5)
+    && not (probe s 9223372036854775807) && probe s (-9223372036854775807 - 1)
+    && not (differs s 0) && differs s 1 && differs s 4
+    && not (probe "" 0) && not (probe "a" 0)
+    && probe (cut s 2 3) 1 && not (probe (cut s 0 1) 0)
+    && binary "_a\x00bcdefg\xff" && not (binary "_a\x00bcdefg\xfe")
+    && cut s 3 3 == "ab"
+  then "ok" else "failed"
+TUNA
+bin/tuna build "$tmp/bounds.tuna" "$tmp/vm" >/dev/null
+bin/tuna build --aot "$tmp/bounds.tuna" "$tmp/aot" >/dev/null
+for runner in "$tmp/vm" "$tmp/aot"; do
+  [[ $("$runner" abxab) == ok ]]
+  [[ $("$runner" abxba) == failed ]]
+done
+echo 'AOT local byte slice tests passed'
